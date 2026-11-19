@@ -34,6 +34,7 @@ typedef struct SlpReadResult
 } SlpReadResult;
 
 #define PAYLOAD_SIZES_BUFFER_SIZE 0x100
+#define SLIPMEM_SIZE 0x00300000
 
 typedef struct SlpGameReader
 {

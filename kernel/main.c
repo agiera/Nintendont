@@ -410,7 +410,9 @@ int _main( int argc, char *argv[] )
 	PatchInit();
 	SlippiMemoryInit();
 
-	if (SlippiFileWrite == 1)
+	u32 SlippiFtpUpload = ConfigGetConfig(NIN_CFG_SLIPPI_FTP) &&
+		ConfigGetConfig(NIN_CFG_NETWORK);
+	if (SlippiFileWrite == 1 || SlippiFtpUpload)
 		SlippiFileWriterInit(slippi_replays_led);
 
 /* KERNEL_RUNNING BOOT STAGE

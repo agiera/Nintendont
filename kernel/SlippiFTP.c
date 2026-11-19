@@ -145,10 +145,11 @@ static int slippi_ftp_read_response(slippi_ftp_client_t* client);
 static int slippi_ftp_send_command(slippi_ftp_client_t* client, const char* command);
 static void slippi_ftp_disconnect(slippi_ftp_client_t* client);
 static int transfer_exact(int socket, char *buf, int length, int is_send);
-static int send_from_file(int data_socket, const char* filepath);
+static int send_from_file(int data_socket, const char* filepath, u32 start_offset);
 static int send_from_buffer(int data_socket, const u8* buf, u32 len);
 static int slippi_ftp_upload_stream_metadata_sidecar(slippi_ftp_client_t* client, const char* remote_replay_path);
 static int build_stream_metadata_json(char* out, u16 outCap);
+static int slippi_ftp_start_stream_upload_internal(const char* local_path, const char* remote_path, int resume_spool);
 
 static int stream_sink(const u8* data, u32 len) {
 	return transfer_exact(stream_upload.data_socket, (char*)data, len, 1) < 0 ? -1 : 0;
@@ -288,7 +289,7 @@ ip_success:
 }
 
 // Send file data over socket - based on ftpii's send_from_file
-static int send_from_file(int data_socket, const char* filepath) {
+static int send_from_file(int data_socket, const char* filepath, u32 start_offset) {
 	FIL file;
 	FRESULT result = f_open_secondary_drive(&file, filepath, FA_READ);
 	if (result != FR_OK) {
@@ -299,6 +300,10 @@ static int send_from_file(int data_socket, const char* filepath) {
 	// Get file size for progress reporting
 	FSIZE_t file_size = f_size(&file);
 	dbgprintf("FTP: Starting upload of %s (%d bytes)\r\n", filepath, (int)file_size);
+	if (start_offset > file_size || f_lseek(&file, start_offset) != FR_OK) {
+		f_close(&file);
+		return -1;
+	}
 	
 	char buffer[1024]; // Similar to ftpii's FREAD_BUFFER_SIZE
 	UINT bytes_read;
@@ -580,6 +585,23 @@ static int slippi_ftp_authenticate(slippi_ftp_client_t* client, const char* user
 // If local_path is NULL, mem_buf/mem_len are STORed directly from memory instead.
 static int slippi_ftp_upload_file(slippi_ftp_client_t* client, const char* local_path, const u8* mem_buf, u32 mem_len, const char* remote_path) {
 	extern s32 top_fd;
+	char transfer_path[288];
+	u32 resume_offset = 0;
+	bool resume_compressed_file = false;
+
+	strncpy(transfer_path, remote_path, sizeof(transfer_path) - 1);
+	transfer_path[sizeof(transfer_path) - 1] = '\0';
+	if (local_path) {
+		u32 local_len = strlen(local_path);
+		if (local_len >= 5 && strcmp(local_path + local_len - 5, ".slpz") == 0) {
+			u32 remote_len = strlen(transfer_path);
+			if (remote_len + 1 >= sizeof(transfer_path))
+				return SLIPPI_FTP_UPLOAD_FAIL;
+			transfer_path[remote_len] = 'z';
+			transfer_path[remote_len + 1] = '\0';
+			resume_compressed_file = true;
+		}
+	}
 	
 	if (!client->connected || !client->authenticated) {
 		dbgprintf("FTP: Upload failed - not connected or authenticated\r\n");
@@ -609,6 +631,44 @@ static int slippi_ftp_upload_file(slippi_ftp_client_t* client, const char* local
 	if (response_code != 200) {
 		dbgprintf("FTP: TYPE command failed with code %d\r\n", response_code);
 		return SLIPPI_FTP_UPLOAD_FAIL;
+	}
+
+	if (resume_compressed_file) {
+		char size_cmd[320];
+		_sprintf(size_cmd, "SIZE %s", transfer_path);
+		send_result = slippi_ftp_send_command(client, size_cmd);
+		if (send_result != SLIPPI_FTP_SUCCESS)
+			return send_result == SLIPPI_FTP_CONNECT_FAIL ? send_result : SLIPPI_FTP_UPLOAD_FAIL;
+
+		response_code = slippi_ftp_read_response(client);
+		if (response_code == 213) {
+			const char* size_text = client->response_buffer + 4;
+			while (*size_text == ' ' || *size_text == '\t')
+				size_text++;
+			while (*size_text >= '0' && *size_text <= '9') {
+				u32 digit = (u32)(*size_text++ - '0');
+				if (resume_offset > (0xFFFFFFFFu - digit) / 10)
+					return SLIPPI_FTP_UPLOAD_FAIL;
+				resume_offset = resume_offset * 10 + digit;
+			}
+		} else if (response_code != 550) {
+			return response_code == SLIPPI_FTP_CONNECT_FAIL
+				? response_code
+				: SLIPPI_FTP_UPLOAD_FAIL;
+		}
+
+		if (resume_offset > 0) {
+			char rest_cmd[32];
+			_sprintf(rest_cmd, "REST %u", resume_offset);
+			send_result = slippi_ftp_send_command(client, rest_cmd);
+			if (send_result != SLIPPI_FTP_SUCCESS)
+				return send_result == SLIPPI_FTP_CONNECT_FAIL ? send_result : SLIPPI_FTP_UPLOAD_FAIL;
+			response_code = slippi_ftp_read_response(client);
+			if (response_code != 350)
+				return response_code == SLIPPI_FTP_CONNECT_FAIL
+					? response_code
+					: SLIPPI_FTP_UPLOAD_FAIL;
+		}
 	}
 	
 	// Enter passive mode (PASV)
@@ -728,7 +788,7 @@ pasv_success:
 	
 	// Send STOR command
 	char stor_cmd[256];
-	_sprintf(stor_cmd, "STOR %s", remote_path);
+	_sprintf(stor_cmd, "STOR %s", transfer_path);
 	
 	dbgprintf("FTP: Sending STOR command: %s\r\n", stor_cmd);
 	send_result = slippi_ftp_send_command(client, stor_cmd);
@@ -758,7 +818,7 @@ pasv_success:
 	
 	// Transfer data
 	dbgprintf("FTP: Starting file data transfer\r\n");
-	int file_result = local_path ? send_from_file(data_socket, local_path)
+	int file_result = local_path ? send_from_file(data_socket, local_path, resume_offset)
 	                             : send_from_buffer(data_socket, mem_buf, mem_len);
 	dbgprintf("FTP: File transfer result: %d\r\n", file_result);
 	
@@ -916,10 +976,11 @@ static int transfer_exact(int socket, char *buf, int length, int is_send) {
 	int remaining = length;
 	int bytes_transferred;
 	u32 progress_timer = read32(HW_TIMER);
-	// Wi-Fi stalls of several seconds are routine at a busy venue; the game
-	// data ring (SLIPMEM_SIZE) buffers minutes of play, so waiting is safe.
+	// Dual-mode disk spooling must keep advancing even when FTP stalls. Give
+	// resumable sends a short window, then let the next low-backlog pass retry.
 	const int retry_delay_ms = 50;
-	const u32 retry_timeout_ms = 30000;
+	const u32 retry_timeout_ms =
+		(stream_upload.spooled && socket == stream_upload.data_socket) ? 1500 : 30000;
 
 	while (remaining > 0) {
 		if (diagnostic_expired())
@@ -1044,7 +1105,16 @@ static void slippi_ftp_disconnect(slippi_ftp_client_t* client) {
 
 // Start a streaming upload
 int slippi_ftp_start_stream_upload(const char* local_path, const char* remote_path) {
+	return slippi_ftp_start_stream_upload_internal(local_path, remote_path, 0);
+}
+
+int slippi_ftp_start_spooled_upload(const char* local_path, const char* remote_path) {
+	return slippi_ftp_start_stream_upload_internal(local_path, remote_path, 1);
+}
+
+static int slippi_ftp_start_stream_upload_internal(const char* local_path, const char* remote_path, int resume_spool) {
 	extern s32 top_fd;
+	u32 resume_offset = 0;
 	
 	if (!ftp_initialized || !slippi_settings || !slippi_settings->ftp_enabled) {
 		dbgprintf("FTP Stream: Not initialized or FTP disabled\r\n");
@@ -1104,6 +1174,48 @@ int slippi_ftp_start_stream_upload(const char* local_path, const char* remote_pa
 	if (response_code != 200) {
 		slippi_ftp_disconnect(&stream_client);
 		return SLIPPI_FTP_UPLOAD_FAIL;
+	}
+
+	if (resume_spool) {
+		char size_cmd[288];
+		_sprintf(size_cmd, "SIZE %sz", remote_path);
+		send_result = slippi_ftp_send_command(&stream_client, size_cmd);
+		if (send_result != SLIPPI_FTP_SUCCESS) {
+			slippi_ftp_disconnect(&stream_client);
+			return send_result == SLIPPI_FTP_CONNECT_FAIL ? send_result : SLIPPI_FTP_UPLOAD_FAIL;
+		}
+		response_code = slippi_ftp_read_response(&stream_client);
+		if (response_code == 213) {
+			const char* size_text = stream_client.response_buffer + 4;
+			while (*size_text == ' ' || *size_text == '\t')
+				size_text++;
+			while (*size_text >= '0' && *size_text <= '9') {
+				u32 digit = (u32)(*size_text++ - '0');
+				if (resume_offset > (0xFFFFFFFFu - digit) / 10) {
+					slippi_ftp_disconnect(&stream_client);
+					return SLIPPI_FTP_UPLOAD_FAIL;
+				}
+				resume_offset = resume_offset * 10 + digit;
+			}
+		} else if (response_code != 550) {
+			slippi_ftp_disconnect(&stream_client);
+			return response_code == SLIPPI_FTP_CONNECT_FAIL ? response_code : SLIPPI_FTP_UPLOAD_FAIL;
+		}
+
+		if (resume_offset > 0) {
+			char rest_cmd[32];
+			_sprintf(rest_cmd, "REST %u", resume_offset);
+			send_result = slippi_ftp_send_command(&stream_client, rest_cmd);
+			if (send_result != SLIPPI_FTP_SUCCESS) {
+				slippi_ftp_disconnect(&stream_client);
+				return send_result == SLIPPI_FTP_CONNECT_FAIL ? send_result : SLIPPI_FTP_UPLOAD_FAIL;
+			}
+			response_code = slippi_ftp_read_response(&stream_client);
+			if (response_code != 350) {
+				slippi_ftp_disconnect(&stream_client);
+				return response_code == SLIPPI_FTP_CONNECT_FAIL ? response_code : SLIPPI_FTP_UPLOAD_FAIL;
+			}
+		}
 	}
 	
 	// Enter passive mode
@@ -1231,9 +1343,12 @@ stream_data_connect_success:
 	}
 	
 	// Initialize stream state
-	slpz_reset();
+	if (!resume_spool)
+		slpz_reset();
 	stream_upload.active = 1;
-	stream_upload.bytes_uploaded = 0;
+	stream_upload.bytes_uploaded = resume_offset;
+	stream_upload.resume_offset = resume_offset;
+	stream_upload.spooled = resume_spool ? 1 : 0;
 	stream_upload.client = &stream_client;
 	strncpy(stream_upload.remote_filename, remote_path, sizeof(stream_upload.remote_filename) - 1);
 	strncpy(stream_upload.local_filepath, local_path, sizeof(stream_upload.local_filepath) - 1);
@@ -1260,6 +1375,22 @@ int slippi_ftp_stream_data(const void* data, u32 size) {
 	return SLIPPI_FTP_SUCCESS;
 }
 
+int slippi_ftp_stream_encoded_data(const void* data, u32 size) {
+	if (!stream_upload.active || !stream_upload.spooled ||
+	    stream_upload.data_socket < 0 || !data || size == 0) {
+		return SLIPPI_FTP_ERROR;
+	}
+
+	if (transfer_exact(stream_upload.data_socket, (char*)data, size, 1) < 0) {
+		dbgprintf("FTP Stream: Failed to send spooled bytes (%d bytes)\r\n", size);
+		stream_upload.active = 0;
+		return SLIPPI_FTP_UPLOAD_FAIL;
+	}
+
+	stream_upload.bytes_uploaded += size;
+	return SLIPPI_FTP_SUCCESS;
+}
+
 // Finish the streaming upload
 int slippi_ftp_finish_stream_upload(void) {
 	extern s32 top_fd;
@@ -1274,7 +1405,7 @@ int slippi_ftp_finish_stream_upload(void) {
 	// Close data connection
 	if (stream_upload.data_socket >= 0) {
 		// Every write was sync-flushed, so a failure here loses no replay data.
-		if (stream_upload.active)
+		if (stream_upload.active && !stream_upload.spooled)
 			slpz_finish(stream_sink);
 		close(top_fd, stream_upload.data_socket);
 		stream_upload.data_socket = -1;
@@ -1342,6 +1473,10 @@ void slippi_ftp_cancel_stream_upload(void) {
 // Check if streaming upload is active
 int slippi_ftp_is_stream_active(void) {
 	return stream_upload.active;
+}
+
+u32 slippi_ftp_get_resume_offset(void) {
+	return stream_upload.resume_offset;
 }
 
 int slippi_ftp_upload_replay_file(const char* local_path, const char* remote_path) {

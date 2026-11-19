@@ -12,7 +12,6 @@
 #include "string.h"
 
 // Dimensions for the circular buffer
-#define SLIPMEM_SIZE	0x00300000
 #define SLIPMEM_BASE	0x12b80000
 #define SLIPMEM_TAIL	(SLIPMEM_HEAD + SLIPMEM_SIZE)
 #define SlipMemClear()	memset32(SlipMem, 0, SLIPMEM_SIZE)
