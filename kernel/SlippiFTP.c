@@ -844,7 +844,7 @@ pasv_error:
 	dbgprintf("FTP: Failed to parse PASV response\r\n");
 	return SLIPPI_FTP_UPLOAD_FAIL;
 	
-pasv_success:
+pasv_success: ;
 	
 	// Open and connect data socket (with server IP fallback)
 	u32 data_ip = (h1 << 24) | (h2 << 16) | (h3 << 8) | h4;
@@ -1342,7 +1342,7 @@ stream_pasv_error:
 	slippi_ftp_disconnect(&stream_client);
 	return SLIPPI_FTP_UPLOAD_FAIL;
 	
-stream_pasv_success:
+stream_pasv_success: ;
 	
 	// Open and connect data connection (with server IP fallback)
 	u32 data_ip = (h1 << 24) | (h2 << 16) | (h3 << 8) | h4;
