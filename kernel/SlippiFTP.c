@@ -6,6 +6,7 @@ Based on ftpii FTP implementation
 
 #include "SlippiFTP.h"
 #include "SlippiCompress.h"
+#include "SlippiLag.h"
 #include "SlippiFileWriter.h"
 #include "Config.h"
 #include "SlippiMemory.h"
@@ -178,7 +179,10 @@ static int build_stream_metadata_json(char* out, u16 outCap);
 static void slippi_ftp_cancel_stream_upload_impl(void);
 
 static int stream_sink(const u8* data, u32 len) {
-	return transfer_exact(stream_upload.data_socket, (char*)data, len, 1) < 0 ? -1 : 0;
+	SlippiLagSendBegin();
+	int res = transfer_exact(stream_upload.data_socket, (char*)data, len, 1) < 0 ? -1 : 0;
+	SlippiLagSendEnd();
+	return res;
 }
 
 // Initialize FTP client system
@@ -1233,9 +1237,13 @@ stream_data_connect_success:
 		diagnostics.tcp.mss_start = tcp_read_mss(stream_upload.data_socket);
 		mss_check_timer = read32(HW_TIMER);
 
-		// Send STOR command; the server decodes .slpz back to .slp as it arrives.
+		// Send STOR command; compressed streams use .slpz, uncompressed use raw .slp.
 		char stor_cmd[256];
+#if SLIPPI_LAG_MODE == SLIPPI_LAG_MODE_UNCOMPRESSED
+		_sprintf(stor_cmd, "STOR %s", remote_path);
+#else
 		_sprintf(stor_cmd, "STOR %sz", remote_path);
+#endif
 		
 		send_result = slippi_ftp_send_command(&stream_client, stor_cmd);
 		if (send_result != SLIPPI_FTP_SUCCESS) {
@@ -1265,7 +1273,9 @@ stream_data_connect_success:
 	}
 	
 	// Initialize stream state
+#if SLIPPI_LAG_MODE != SLIPPI_LAG_MODE_UNCOMPRESSED
 	slpz_reset();
+#endif
 	stream_upload.active = 1;
 	stream_upload.bytes_uploaded = 0;
 	stream_upload.client = &stream_client;
@@ -1282,7 +1292,15 @@ static int slippi_ftp_stream_data_impl(const void* data, u32 size) {
 		return SLIPPI_FTP_ERROR;
 	}
 	
+#if SLIPPI_LAG_MODE == SLIPPI_LAG_MODE_UNCOMPRESSED
+	SlippiLagSendBegin();
+	int result = transfer_exact(stream_upload.data_socket, (char*)data, size, 1);
+	SlippiLagSendEnd();
+#else
+	SlippiLagCompBegin();
 	int result = slpz_write((const u8*)data, size, stream_sink);
+	SlippiLagCompEnd();
+#endif
 	if (result < 0) {
 		dbgprintf("FTP Stream: Failed to send data chunk (%d bytes), marking stream as inactive\r\n", size);
 		// Mark stream as inactive but don't clean up yet - let finish/cancel handle cleanup
@@ -1308,9 +1326,11 @@ static int slippi_ftp_finish_stream_upload_impl(void) {
 	// Close data connection
 	if (stream_upload.data_socket >= 0) {
 		int finish_ok = 1;
+#if SLIPPI_LAG_MODE != SLIPPI_LAG_MODE_UNCOMPRESSED
 		// Every write was sync-flushed, so a failure here loses no replay data.
 		if (stream_upload.active)
 			finish_ok = (slpz_finish(stream_sink) == 0);
+#endif
 		if (stream_upload.active && finish_ok)
 			ftp_finish_nonblocking_socket(stream_upload.data_socket, 5000);
 		close(top_fd, stream_upload.data_socket);
@@ -1472,6 +1492,20 @@ static int slippi_ftp_upload_diagnostics_impl(const char* remote_path) {
 		diagnostics.fallback_result, diagnostics.local_available, diagnostics.game_end_seen,
 		diagnostics.tcp.mss_start, diagnostics.tcp.mss_min, diagnostics.tcp.raises,
 		diagnostics.tcp.raise_result, diagnostics.tcp.mss_after_raise);
+#if SLIPPI_LAG_MODE != SLIPPI_LAG_MODE_OFF
+	{
+		const SlippiLagSummary *ls = SlippiLagGetSummary();
+		len += _sprintf(payload + len,
+			"\"lag\":{\"mode\":\"%s\",\"frames\":%u,\"over_20ms\":%u,\"over_25ms\":%u,"
+			"\"over_50ms\":%u,\"max_dt_us\":%u,\"drift_ms\":%d,\"max_loop_us\":%u,"
+			"\"loop_over_5ms\":%u,\"loop_over_10ms\":%u,\"comp_calls\":%u,"
+			"\"max_comp_us\":%u,\"comp_total_ms\":%u,\"max_send_us\":%u,\"csv\":%u},",
+			SlippiLagModeName(), ls->frames, ls->over_20ms, ls->over_25ms,
+			ls->over_50ms, ls->max_dt_us, ls->drift_ms, ls->max_loop_us,
+			ls->loop_over_5ms, ls->loop_over_10ms, ls->comp_calls,
+			ls->max_comp_us, ls->comp_total_ms, ls->max_send_us, ls->csv_status);
+	}
+#endif
 	len += _sprintf(payload + len, "\"controller_ports\":[");
 	for (ch = 0; ch < 4; ch++) {
 		SlippiGetControllerProbeState(ch, &probe);

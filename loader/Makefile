@@ -11,7 +11,17 @@ endif
 include $(DEVKITPPC)/wii_rules
 
 # Grab some info from git to make versioning somewhat easier.
-GIT_VERSION := "$(shell git describe --dirty --always --tags)"
+GIT_BASE := $(shell git describe --dirty --always --tags)
+SLIPPI_LAG_MODE ?= 0
+ifeq ($(SLIPPI_LAG_MODE),1)
+	GIT_VERSION := $(GIT_BASE) LAG-CMP
+else ifeq ($(SLIPPI_LAG_MODE),2)
+	GIT_VERSION := $(GIT_BASE) LAG-RAW
+else ifeq ($(SLIPPI_LAG_MODE),3)
+	GIT_VERSION := $(GIT_BASE) LAG-CTL
+else
+	GIT_VERSION := $(GIT_BASE)
+endif
 
 #---------------------------------------------------------------------------------
 # TARGET is the name of the output
@@ -34,7 +44,7 @@ INCLUDES	:= include ../fatfs
 ASFLAGS := $(MACHDEP) -mregnames -D_LANGUAGE_ASSEMBLY
 CFLAGS	:= -O3 -g -std=gnu89 -Wno-format-truncation \
 	   -Wall $(MACHDEP) $(INCLUDE) \
-	   -DNIN_GIT_VERSION=\"$(GIT_VERSION)\" \
+	   -DNIN_GIT_VERSION="\"$(GIT_VERSION)\"" \
 	   -DDEBUG -DDEBUG_MODULE_PATCH -DARCH_IS_BIG_ENDIAN
 CXXFLAGS := $(CFLAGS)
 

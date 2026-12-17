@@ -7,6 +7,7 @@
  */
 
 #include "SlippiMemory.h"
+#include "SlippiLag.h"
 #include "common.h"
 #include "debug.h"
 #include "string.h"
@@ -179,6 +180,7 @@ void SlippiMemoryWrite(const u8 *buf, u32 len)
 
 	// Always increment the global write cursor after updating gameState
 	SlipMemCursor = writeBase + len;
+	SlippiLagOnExiWrite(buf, len);
 }
 
 

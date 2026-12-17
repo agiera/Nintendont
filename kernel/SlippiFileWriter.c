@@ -1,6 +1,7 @@
 #include "SlippiFileWriter.h"
 #include "SlippiMemory.h"
 #include "SlippiFTP.h"
+#include "SlippiLag.h"
 #include "alloc.h"
 #include "debug.h"
 #include "string.h"
@@ -72,6 +73,9 @@ void SlippiFileWriterInit(bool led)
 	replaysLED = led;
 
 	// Only initialize FTP system if both network and FTP are enabled
+#if SLIPPI_LAG_MODE == SLIPPI_LAG_MODE_CONTROL
+	dbgprintf("SlippiFileWriter: FTP disabled in control build\r\n");
+#else
 	if (slippi_settings && ConfigGetConfig(NIN_CFG_SLIPPI_FTP) && ConfigGetConfig(NIN_CFG_NETWORK)) {
 		dbgprintf("SlippiFileWriter: Initializing FTP system\r\n");
 		if (slippi_ftp_init() == SLIPPI_FTP_SUCCESS) {
@@ -88,6 +92,7 @@ void SlippiFileWriterInit(bool led)
 			dbgprintf("SlippiFileWriter: Network not enabled, skipping FTP init\r\n");
 		}
 	}
+#endif
 
 	dbgprintf("SlippiFileWriter: About to create Slippi thread...\r\n");
 	Slippi_Thread = do_thread_create(
@@ -418,7 +423,11 @@ static u32 SlippiHandlerThread(void *arg)
 	bool failedToMount = false;
 	bool hasFile = false;
 	const bool use_usb = ConfigGetUseUSB() != 1;
+#if SLIPPI_LAG_MODE == SLIPPI_LAG_MODE_CONTROL
+	bool ftp_enabled = false;
+#else
 	bool ftp_enabled = (slippi_settings && ConfigGetConfig(NIN_CFG_SLIPPI_FTP) && ConfigGetConfig(NIN_CFG_NETWORK));
+#endif
 	bool mounted = use_usb ? USBStorage_IsInserted_SlippiThread() : true;
 	u32 cycle_delay_ms = THREAD_CYCLE_TIME_MS;
 
@@ -490,6 +499,8 @@ static u32 SlippiHandlerThread(void *arg)
 						f_close(&currentFile);
 						hasFile = false;
 					}
+					if (!use_usb || mounted)
+						SlippiLagWriteCsvSecondary();
 					if (ftp_enabled)
 						slippi_ftp_upload_diagnostics(ftp_remote_path);
 					ftp_remote_path[0] = '\0';
@@ -618,10 +629,12 @@ static u32 SlippiHandlerThread(void *arg)
 				continue;
 			}
 
+			SlippiLagUsbBegin();
 			FRESULT writeResult = f_write(&currentFile, readBuf, wrote, &wrote);
 			if (replaysLED && writeResult == FR_OK && wrote > 0)
 				flashLED();
 			f_sync(&currentFile);
+			SlippiLagUsbEnd();
 
 			if (wrote == 0)
 				continue;
@@ -709,6 +722,9 @@ static u32 SlippiHandlerThread(void *arg)
 					} else {
 						dbgprintf("SlippiHandlerThread: File verification failed (%d)\r\n", testResult);
 					}
+
+					if (!use_usb || mounted)
+						SlippiLagWriteCsvSecondary();
 
 					if (ftp_enabled && ftp_remote_path[0] != '\0') {
 						slippi_ftp_upload_diagnostics(ftp_remote_path);

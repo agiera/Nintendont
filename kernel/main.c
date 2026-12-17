@@ -39,6 +39,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 
 #include "SlippiMemory.h"
 #include "SlippiFileWriter.h"
+#include "SlippiLag.h"
 #include "SlippiNetwork.h"
 #include "SlippiNetworkBroadcast.h"
 #include "net.h"
@@ -459,6 +460,7 @@ int _main( int argc, char *argv[] )
  * Then, spawn the Slippi networking threads.
  */
 	InitMacAddress();
+#if SLIPPI_LAG_MODE != SLIPPI_LAG_MODE_CONTROL
 	u32 UseNetwork = ConfigGetConfig(NIN_CFG_NETWORK);
 	u32 UseNetworkFailsafe = ConfigGetConfig(NIN_CFG_NETWORK_FAILSAFE);
 	if (UseNetwork == 1)
@@ -488,6 +490,13 @@ int _main( int argc, char *argv[] )
 		NetDisconnect();
 		NetworkStarted = 0;
 	}
+#else
+	if (NetIsReady())
+	{
+		NetDisconnect();
+		NetworkStarted = 0;
+	}
+#endif
 
 /* CONFIG_INIT BOOT STAGE
  * Double check that we've read a copy of the Nintendont config into memory
@@ -574,6 +583,7 @@ int _main( int argc, char *argv[] )
 	StreamInit();
 	PatchInit();
 	SlippiMemoryInit();
+	SlippiLagInit();
 
 	if (SlippiFileWrite == 1)
 		SlippiFileWriterInit(slippi_replays_led);
@@ -588,7 +598,9 @@ int _main( int argc, char *argv[] )
 	mdelay(1000);
 	BootStatus(KERNEL_RUNNING, s_size, s_cnt);
 	mdelay(1000); //wait before hw flag changes
+#if SLIPPI_LAG_MODE != SLIPPI_LAG_MODE_CONTROL
 	NetAllowReconnect();
+#endif
 	dbgprintf("Kernel Start\r\n");
 	dbgprintf("Main Thread ID: %d\r\n", thread_get_id());
 
@@ -642,6 +654,7 @@ int _main( int argc, char *argv[] )
 	while (1)
 	{
 		_ahbMemFlush(0);
+		SlippiLagTrackMainLoop(DI_IRQ);
 
 		//Does interrupts again if needed
 		if (TimerDiffTicks(InterruptTimer) > 15820) //about 120 times a second
@@ -683,6 +696,11 @@ int _main( int argc, char *argv[] )
 				GCNCard_Save();
 				SaveCard = false;
 			}
+		}
+		else if (SlippiLagNeedsMainDriveWrite())
+		{
+			DIFinishAsync();
+			SlippiLagWriteCsvMainDrive();
 		}
 		else if(UseUSB && TimerDiffSeconds(USBReadTimer) > 149) /* Read random sector every 2 mins 30 secs */
 		{
