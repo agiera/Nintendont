@@ -33,6 +33,8 @@ typedef struct {
     char remote_filename[256];
     char local_filepath[256];
     u32 bytes_uploaded;
+    u32 resume_offset;
+    u8 spooled;
     slippi_ftp_client_t* client;
 } slippi_ftp_stream_t;
 
@@ -43,10 +45,13 @@ bool slippi_ftp_is_busy(void);
 
 // Streaming upload functions
 int slippi_ftp_start_stream_upload(const char* local_path, const char* remote_path);
+int slippi_ftp_start_spooled_upload(const char* local_path, const char* remote_path, bool send_metadata);
 int slippi_ftp_stream_data(const void* data, u32 size);
+int slippi_ftp_stream_encoded_data(const void* data, u32 size);
 int slippi_ftp_finish_stream_upload(void);
 void slippi_ftp_cancel_stream_upload(void);
 int slippi_ftp_is_stream_active(void);
+u32 slippi_ftp_get_resume_offset(void);
 
 // Upload a finalized replay file in one shot (preserves patched raw_len header).
 int slippi_ftp_upload_replay_file(const char* local_path, const char* remote_path);

@@ -49,6 +49,21 @@ This is a running list of noteworthy changes from upstream Nintendont:
 - Inject a Slippi file thread for writing gamedata to a USB storage device
 - Inject a Slippi server thread for communicating with remote clients over TCP/IP
 
+### Replay Storage and FTP Uploads
+
+Replay file writing and FTP upload can be enabled independently. With only one
+option enabled, the writer keeps the existing behavior for that destination.
+When both are enabled and the secondary storage device is available, the writer
+stores a compressed `.slpz` spool on that device and sends its bytes to FTP when
+the in-memory replay backlog is below half the ring-buffer capacity. The local
+spool is the source for FTP catch-up and retries; a small `.ftpq` marker records
+the local path, remote path, and last attempted offset.
+
+If a transfer is interrupted, the server retains the partial compressed upload.
+The writer resumes it using the server's current file size and drains completed
+backlog files between games, newest first. The local `.slpz` is retained after
+upload and must be decompressed to use as a regular `.slp` replay.
+
 ### Quick Nintendont Overview
 Nintendont has two main components:
 
@@ -109,4 +124,3 @@ features will exist in-tree (for now, this is up to you to implement if you need
 At the front-end of the stack, Nintendont uses [FatFS](http://elm-chan.org/fsw/ff/doc/appnote.html)
 to expose an interface for doing file operations on USB/SD. The underlying Nintendont
 code for USB and SD card works by passing messages to the actual IOS USB/SD drivers.
-

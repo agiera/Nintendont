@@ -585,7 +585,13 @@ int _main( int argc, char *argv[] )
 	SlippiMemoryInit();
 	SlippiLagInit();
 
-	if (SlippiFileWrite == 1)
+#if SLIPPI_LAG_MODE == SLIPPI_LAG_MODE_CONTROL
+	u32 SlippiFtpUpload = 0;
+#else
+	u32 SlippiFtpUpload = ConfigGetConfig(NIN_CFG_SLIPPI_FTP) &&
+		ConfigGetConfig(NIN_CFG_NETWORK);
+#endif
+	if (SlippiFileWrite == 1 || SlippiFtpUpload)
 		SlippiFileWriterInit(slippi_replays_led);
 
 /* KERNEL_RUNNING BOOT STAGE
@@ -858,7 +864,8 @@ int _main( int argc, char *argv[] )
 
 	if (SlippiServerStarted)
 		SlippiNetworkShutdown();
-	SlippiFileWriterShutdown();
+	if (SlippiFileWrite == 1 || SlippiFtpUpload)
+		SlippiFileWriterShutdown();
 
 	if (ConfigGetConfig(NIN_CFG_LOG))
 		sdhc_log_destroy();
