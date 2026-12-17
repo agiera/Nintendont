@@ -22,6 +22,8 @@ Based on ftpii FTP implementation
 extern struct recordingState gameState;
 
 #define FTP_BUFFER_SIZE 1024
+#define FTP_CONNECT_TIMEOUT_MS 5000
+#define FTP_RESPONSE_TIMEOUT_MS 10000
 #define CRLF "\r\n"
 #define CRLF_LENGTH 2
 
@@ -119,27 +121,32 @@ static int ftp_set_nonblocking(s32 descriptor) {
 
 static s32 ftp_connect_socket(s32 descriptor, struct sockaddr* address) {
 	extern s32 top_fd;
-	if (!diagnostic_upload)
-		return connect(top_fd, descriptor, address);
 	s32 rc = ftp_set_nonblocking(descriptor);
 	if (rc < 0) {
-		diagnostics.diag_connect_err = rc;
-		return -1;
+		if (diagnostic_upload)
+			diagnostics.diag_connect_err = rc;
+		return rc;
 	}
-	s32 last_err = 0;
-	while (!diagnostic_expired()) {
+	u32 start = read32(HW_TIMER);
+	s32 last_err = -1;
+	while (elapsed_ms(start) < FTP_CONNECT_TIMEOUT_MS) {
+		if (diagnostic_expired())
+			break;
 		s32 result = connect(top_fd, descriptor, address);
 		if (result == 0 || result == -30) // -30 is IOS EISCONN: connect already completed.
 			return 0;
 		last_err = result;
+		if (result != -26 && result != -7 && result != -6)
+			break;
 		mdelay(10);
 	}
-	diagnostics.diag_connect_err = last_err;
-	return -1;
+	if (diagnostic_upload)
+		diagnostics.diag_connect_err = last_err;
+	return last_err < 0 ? last_err : -1;
 }
 
 // IOS RSTs a non-blocking socket closed with unacked data, and the server then drops the upload.
-static void ftp_finish_nonblocking_socket(s32 data_socket, u32 timeout_ms) {
+static void ftp_finish_nonblocking_socket(s32 data_socket, u32 timeout_ms, bool abort_on_game_start) {
 	extern s32 top_fd;
 	STACK_ALIGN(u32, params, 2, 32);
 	STACK_ALIGN(u8, scratch, 32, 32);
@@ -149,7 +156,7 @@ static void ftp_finish_nonblocking_socket(s32 data_socket, u32 timeout_ms) {
 	if (IOS_Ioctl(top_fd, IOCTL_SO_SHUTDOWN, params, 8, NULL, 0) < 0)
 		return;
 	while (elapsed_ms(start) < timeout_ms) {
-		if (diagnostic_upload ? diagnostic_expired() : gameState.inGame)
+		if (diagnostic_upload ? diagnostic_expired() : (abort_on_game_start && gameState.inGame))
 			return;
 		s32 result = recvfrom(top_fd, data_socket, scratch, 32, 0);
 		if (result == 0 || (result < 0 && result != -6)) // -6 is IOS EAGAIN.
@@ -487,6 +494,43 @@ static int parse_ipv4_literal(const char* server, u32* out_ip)
 	return 1;
 }
 
+static s32 ftp_open_data_socket(u32 data_ip, u16 data_port)
+{
+	extern s32 top_fd;
+	struct sockaddr_in data_addr;
+	memset(&data_addr, 0, sizeof(data_addr));
+	data_addr.sin_len = 8;
+	data_addr.sin_family = AF_INET;
+	data_addr.sin_port = data_port;
+	memcpy(&data_addr.sin_addr, &data_ip, sizeof(data_ip));
+
+	s32 sock = socket(top_fd, AF_INET, SOCK_STREAM, IPPROTO_IP);
+	if (sock < 0)
+		return sock;
+
+	s32 res = ftp_connect_socket(sock, (struct sockaddr*)&data_addr);
+	if (res == 0)
+		return sock;
+
+	close(top_fd, sock);
+
+	u32 fallback_ip = 0;
+	if (!parse_ipv4_literal(slippi_settings->ftp_server, &fallback_ip) || fallback_ip == data_ip)
+		return res;
+
+	sock = socket(top_fd, AF_INET, SOCK_STREAM, IPPROTO_IP);
+	if (sock < 0)
+		return sock;
+
+	memcpy(&data_addr.sin_addr, &fallback_ip, sizeof(fallback_ip));
+	res = ftp_connect_socket(sock, (struct sockaddr*)&data_addr);
+	if (res == 0)
+		return sock;
+
+	close(top_fd, sock);
+	return res;
+}
+
 static int slippi_ftp_upload_stream_metadata_sidecar(slippi_ftp_client_t* client, const char* remote_replay_path)
 {
 	if (!client || !client->connected || !client->authenticated || !remote_replay_path)
@@ -717,43 +761,15 @@ pasv_error:
 	
 pasv_success:
 	
-	// Create data connection socket
-	dbgprintf("FTP: Creating data connection socket\r\n");
-	s32 data_socket = socket(top_fd, AF_INET, SOCK_STREAM, IPPROTO_IP);
+	// Open and connect data socket (with server IP fallback)
+	u32 data_ip = (h1 << 24) | (h2 << 16) | (h3 << 8) | h4;
+	dbgprintf("FTP: Connecting to data port %d.%d.%d.%d:%d\r\n", h1, h2, h3, h4, data_port);
+	s32 data_socket = ftp_open_data_socket(data_ip, (u16)data_port);
 	if (data_socket < 0) {
-		dbgprintf("FTP: Failed to create data socket (error %d)\r\n", data_socket);
+		dbgprintf("FTP: Failed to connect to data port (error %d)\r\n", data_socket);
 		return SLIPPI_FTP_UPLOAD_FAIL;
 	}
-	dbgprintf("FTP: Data socket created: %d\r\n", data_socket);
-	
-	// Set up data connection address
-	struct sockaddr_in data_addr;
-	memset(&data_addr, 0, sizeof(data_addr));
-	data_addr.sin_len = 8;
-	data_addr.sin_family = AF_INET;
-	data_addr.sin_port = (p1 << 8) | p2;
-	
-	u32 data_ip = (h1 << 24) | (h2 << 16) | (h3 << 8) | h4;
-	memcpy(&data_addr.sin_addr, &data_ip, sizeof(data_ip));
-	
-	// Connect to data port
-	dbgprintf("FTP: Connecting to data port %d.%d.%d.%d:%d\r\n", h1, h2, h3, h4, data_port);
-	s32 data_connect_result = ftp_connect_socket(data_socket, (struct sockaddr*)&data_addr);
-	if (data_connect_result < 0) {
-		dbgprintf("FTP: Failed to connect to PASV data port (error %d), trying server IP fallback\r\n", data_connect_result);
-		u32 fallback_ip = 0;
-		if (parse_ipv4_literal(slippi_settings->ftp_server, &fallback_ip)) {
-			memcpy(&data_addr.sin_addr, &fallback_ip, sizeof(fallback_ip));
-			data_connect_result = ftp_connect_socket(data_socket, (struct sockaddr*)&data_addr);
-		}
-		if (data_connect_result < 0) {
-			dbgprintf("FTP: Failed to connect to fallback data port (error %d)\r\n", data_connect_result);
-			close(top_fd, data_socket);
-			return SLIPPI_FTP_UPLOAD_FAIL;
-		}
-		dbgprintf("FTP: Data connection established via server IP fallback\r\n");
-	}
-	dbgprintf("FTP: Data connection established\r\n");
+	dbgprintf("FTP: Data connection established (%d)\r\n", data_socket);
 	{
 		u32 nodelay = 1;
 		setsockopt(top_fd, data_socket, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
@@ -797,8 +813,8 @@ pasv_success:
 	
 	// Close data connection
 	dbgprintf("FTP: Closing data connection\r\n");
-	if (diagnostic_upload && file_result >= 0)
-		ftp_finish_nonblocking_socket(data_socket, 5000);
+	if (file_result >= 0)
+		ftp_finish_nonblocking_socket(data_socket, 5000, diagnostic_upload || local_path != NULL);
 	close(top_fd, data_socket);
 	
 	if (file_result < 0) {
@@ -848,41 +864,43 @@ static int slippi_ftp_read_response(slippi_ftp_client_t* client) {
 	int lines_read = 0;
 	int consecutive_failures = 0;
 	const int max_consecutive_failures = 10;
+	u32 start_timer = read32(HW_TIMER);
+	STACK_ALIGN(char, ch_buf, 32, 32);
 	
 	dbgprintf("FTP: Starting to read response...\r\n");
 	
 	while (total_read < sizeof(client->response_buffer) - 1 && lines_read < 20) { // Allow more lines
-		if (diagnostic_expired())
+		if (diagnostic_expired() || elapsed_ms(start_timer) >= FTP_RESPONSE_TIMEOUT_MS) {
+			if (!diagnostic_expired())
+				ftp_check_link_on_error(-6);
+			client->connected = 0;
 			return SLIPPI_FTP_CONNECT_FAIL;
-		char ch;
-		s32 bytes_read = recvfrom(top_fd, client->socket, &ch, 1, 0);
+		}
+		s32 bytes_read = recvfrom(top_fd, client->socket, ch_buf, 1, 0);
 		
 		if (bytes_read <= 0) {
-			consecutive_failures++;
 			if (bytes_read == 0) {
 				// Connection closed by server
 				dbgprintf("FTP: Server closed connection during response read\r\n");
 				client->connected = 0;
 				return SLIPPI_FTP_CONNECT_FAIL;
-			} else if (bytes_read < 0) {
-				if (diagnostic_upload) {
-					mdelay(10);
-					continue;
-				}
-				// Network error
-				if (consecutive_failures >= max_consecutive_failures) {
-					dbgprintf("FTP: Too many consecutive network errors (%d), assuming disconnection\r\n", consecutive_failures);
+			} else if (bytes_read == -6) { // -6 is IOS EAGAIN.
+				mdelay(10);
+				continue;
+			} else {
+				consecutive_failures++;
+				if (bytes_read == -39 || consecutive_failures >= max_consecutive_failures) {
+					dbgprintf("FTP: Network error during response read (%d, count=%d)\r\n", bytes_read, consecutive_failures);
+					ftp_check_link_on_error(bytes_read);
 					client->connected = 0;
 					return SLIPPI_FTP_CONNECT_FAIL;
 				}
-				// Small delay before retry
-				volatile int delay_count;
-				for (delay_count = 0; delay_count < 50000; delay_count++);
+				mdelay(10);
 				continue;
 			}
-		} else {
-			consecutive_failures = 0; // Reset on successful read
 		}
+		consecutive_failures = 0; // Reset on successful read
+		char ch = ch_buf[0];
 		
 		if (ch == '\n') {
 			// End of line
@@ -1197,42 +1215,18 @@ stream_pasv_error:
 	
 stream_pasv_success:
 	
-	// Create data connection
-	stream_upload.data_socket = socket(top_fd, AF_INET, SOCK_STREAM, IPPROTO_IP);
-	if (stream_upload.data_socket < 0) {
-		slippi_ftp_disconnect(&stream_client);
-		return SLIPPI_FTP_UPLOAD_FAIL;
-	}
-	
-	// Connect to data port
-	struct sockaddr_in data_addr;
-	memset(&data_addr, 0, sizeof(data_addr));
-	data_addr.sin_len = 8;
-	data_addr.sin_family = AF_INET;
-	data_addr.sin_port = (p1 << 8) | p2;
-	
+	// Open and connect data connection (with server IP fallback)
 	u32 data_ip = (h1 << 24) | (h2 << 16) | (h3 << 8) | h4;
-	memcpy(&data_addr.sin_addr, &data_ip, sizeof(data_ip));
-	
-	if (connect(top_fd, stream_upload.data_socket, (struct sockaddr*)&data_addr) < 0) {
-		u32 fallback_ip = 0;
-		if (parse_ipv4_literal(slippi_settings->ftp_server, &fallback_ip)) {
-			memcpy(&data_addr.sin_addr, &fallback_ip, sizeof(fallback_ip));
-			if (connect(top_fd, stream_upload.data_socket, (struct sockaddr*)&data_addr) == 0) {
-				dbgprintf("FTP Stream: Data connection established via server IP fallback\r\n");
-				goto stream_data_connect_success;
-			}
-		}
-		close(top_fd, stream_upload.data_socket);
+	u16 data_port = (u16)((p1 << 8) | p2);
+	stream_upload.data_socket = ftp_open_data_socket(data_ip, data_port);
+	if (stream_upload.data_socket < 0) {
 		stream_upload.data_socket = -1;
 		slippi_ftp_disconnect(&stream_client);
 		return SLIPPI_FTP_UPLOAD_FAIL;
 	}
 
-stream_data_connect_success:
 	{
 		u32 nodelay = 1;
-		ftp_set_nonblocking(stream_upload.data_socket);
 		setsockopt(top_fd, stream_upload.data_socket, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
 		diagnostics.tcp.mss_start = tcp_read_mss(stream_upload.data_socket);
 		mss_check_timer = read32(HW_TIMER);
@@ -1332,7 +1326,7 @@ static int slippi_ftp_finish_stream_upload_impl(void) {
 			finish_ok = (slpz_finish(stream_sink) == 0);
 #endif
 		if (stream_upload.active && finish_ok)
-			ftp_finish_nonblocking_socket(stream_upload.data_socket, 5000);
+			ftp_finish_nonblocking_socket(stream_upload.data_socket, 5000, true);
 		close(top_fd, stream_upload.data_socket);
 		stream_upload.data_socket = -1;
 	}
