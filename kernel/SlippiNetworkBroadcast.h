@@ -5,6 +5,7 @@
 void reset_broadcast_timer();
 void SlippiNetworkBroadcastShutdown();
 s32 SlippiNetworkBroadcastInit();
+bool SlippiNetworkBroadcastIsBusy(void);
 
 
 #endif // __SLIPPI_NETWORK_BROADCAST_H__

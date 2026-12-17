@@ -588,6 +588,7 @@ int _main( int argc, char *argv[] )
 	mdelay(1000);
 	BootStatus(KERNEL_RUNNING, s_size, s_cnt);
 	mdelay(1000); //wait before hw flag changes
+	NetAllowReconnect();
 	dbgprintf("Kernel Start\r\n");
 	dbgprintf("Main Thread ID: %d\r\n", thread_get_id());
 
@@ -837,7 +838,8 @@ int _main( int argc, char *argv[] )
 	if( ConfigGetConfig(NIN_CFG_MEMCARDEMU) )
 		EXIShutdown();
 
-	SlippiNetworkShutdown();
+	if (SlippiServerStarted)
+		SlippiNetworkShutdown();
 	SlippiFileWriterShutdown();
 
 	if (ConfigGetConfig(NIN_CFG_LOG))

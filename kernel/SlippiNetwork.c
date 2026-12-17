@@ -7,6 +7,7 @@
 #include "SlippiDebug.h"
 #include "SlippiMemory.h"
 #include "SlippiCommunication.h"
+#include "SlippiFTP.h"
 
 #include "common.h"
 #include "string.h"
@@ -31,6 +32,7 @@
 #define THREAD_CYCLE_TIME_MS	1	// Thread loop interval (ms)
 #define HANDSHAKE_TIMEOUT_MS	5000	// Handshake timeout (ms)
 #define CHECK_ALIVE_S		2	// Interval for HELO packets (s)
+#define IDLE_LINK_CHECK_SECS	10	// Interval for idle link health checks (s)
 
 // Thread state
 static u32 SlippiNetwork_Thread;
@@ -63,6 +65,7 @@ extern struct recordingState gameState;
 
 // Used to determine whether to force a position on a client
 static bool overflowEncountered;
+static u32 last_link_check_ticks = 0;
 
 /* SlippiNetworkInit()
  * Dispatch the server thread. This should only be run once in kernel/main.c
@@ -101,6 +104,7 @@ bool waitForMessage(s32 socket, u32 timeout_ms)
 	STACK_ALIGN(struct pollsd, client_poll, 1, 32);
 	client_poll[0].socket = socket;
 	client_poll[0].events = POLLIN;
+	client_poll[0].revents = 0;
 
 	s32 res = poll(top_fd, client_poll, 1, timeout_ms);
 	dbgprintf("[Client Msg] Result: %d\r\n", res);
@@ -281,50 +285,79 @@ s32 startServer()
 {
 	s32 res;
 
-	// If things are broken, stop trying to initialize the server
-	if (server_retries >= MAX_SERVER_RETRIES)
-	{
-		// Maybe shutdown the network thread here?
-		if (server_retries == MAX_SERVER_RETRIES) {
-			dbgprintf("WARN: MAX_SERVER_RETRIES exceeded, giving up\r\n");
-			server_retries += 1;
-		}
-
+	if (!NetIsReady())
 		return -1;
-	}
 
 	server_sock = socket(top_fd, AF_INET, SOCK_STREAM, IPPROTO_IP);
 	if (server_sock < 0)
 	{
-		dbgprintf("WARN: server socket returned %d\r\n", server_sock);
-		server_retries += 1;
+		s32 err = server_sock;
+		dbgprintf("WARN: server socket returned %d\r\n", err);
 		server_sock = -1;
 
-		// Wait before trying again? Seems like if it fails on WiFi with -39 it would just continue
-		// failing anyway
-		mdelay(1000);
+		if (err == -39 || !NetCheckHostIp())
+		{
+			server_retries = 0;
+			NetRequestReconnect();
+			return err;
+		}
 
-		return server_sock;
+		server_retries += 1;
+		mdelay(1000);
+		if (server_retries >= MAX_SERVER_RETRIES)
+		{
+			server_retries = 0;
+			NetRequestReconnect();
+		}
+
+		return err;
 	}
 
 	res = bind(top_fd, server_sock, (struct sockaddr *)&server);
 	if (res < 0)
 	{
 		stopServer();
-		server_retries += 1;
 		dbgprintf("WARN: bind() failed with: %d\r\n", res);
+		if (res == -39 || !NetCheckHostIp())
+		{
+			server_retries = 0;
+			NetRequestReconnect();
+			return res;
+		}
+
+		server_retries += 1;
+		mdelay(1000);
+		if (server_retries >= MAX_SERVER_RETRIES)
+		{
+			server_retries = 0;
+			NetRequestReconnect();
+		}
 		return res;
 	}
 	res = listen(top_fd, server_sock, 1);
 	if (res < 0)
 	{
 		stopServer();
-		server_retries += 1;
 		dbgprintf("WARN: listen() failed with: %d\r\n", res);
+		if (res == -39 || !NetCheckHostIp())
+		{
+			server_retries = 0;
+			NetRequestReconnect();
+			return res;
+		}
+
+		server_retries += 1;
+		mdelay(1000);
+		if (server_retries >= MAX_SERVER_RETRIES)
+		{
+			server_retries = 0;
+			NetRequestReconnect();
+		}
 		return res;
 	}
 
 	server_retries = 0;
+	last_link_check_ticks = read32(HW_TIMER);
 	return server_sock;
 }
 
@@ -439,7 +472,47 @@ void listenForClient()
 	if (client.socket >= 0)
 		return;
 
-	// Block here until we accept a new client connection
+	STACK_ALIGN(struct pollsd, server_poll, 1, 32);
+	server_poll[0].socket = server_sock;
+	server_poll[0].events = POLLIN;
+	server_poll[0].revents = 0;
+
+	s32 res = poll(top_fd, server_poll, 1, 1000);
+	if (res < 0)
+	{
+		dbgprintf("WARN: server poll returned %d, server restart\r\n", res);
+		stopServer();
+		if (res == -39 || !NetCheckHostIp())
+			NetRequestReconnect();
+		return;
+	}
+
+	if (res == 0)
+	{
+		if (!gameState.inGame &&
+		    TicksToSecs(read32(HW_TIMER) - last_link_check_ticks) >= IDLE_LINK_CHECK_SECS)
+		{
+			last_link_check_ticks = read32(HW_TIMER);
+			if (!NetCheckHostIp())
+			{
+				stopServer();
+				NetRequestReconnect();
+			}
+		}
+		return;
+	}
+
+	if (server_poll[0].revents & (POLLERR | POLLHUP | POLLNVAL))
+	{
+		stopServer();
+		if (!NetCheckHostIp())
+			NetRequestReconnect();
+		return;
+	}
+
+	if (!(server_poll[0].revents & POLLIN))
+		return;
+
 	s32 socket = accept(top_fd, server_sock);
 
 	// If the socket isn't valid, accept() returned some error
@@ -447,6 +520,8 @@ void listenForClient()
 	{
 		dbgprintf("WARN: accept returned %d, server restart\r\n", socket);
 		stopServer();
+		if (socket == -39 || !NetCheckHostIp())
+			NetRequestReconnect();
 		return;
 	}
 
@@ -522,6 +597,57 @@ s32 handleFileTransfer()
 }
 
 
+static bool ensureNetworkReady(void)
+{
+	if (NetReconnectRequested())
+	{
+		if (gameState.inGame)
+			return NetIsReady();
+
+		NetMarkNotReady();
+		if (client.socket >= 0)
+			killClient();
+		if (server_sock >= 0)
+			stopServer();
+
+		int wait_i;
+		for (wait_i = 0; wait_i < 100; wait_i++)
+		{
+			if (!slippi_ftp_is_busy() && !SlippiNetworkBroadcastIsBusy())
+				break;
+			if (gameState.inGame)
+				break;
+			mdelay(20);
+		}
+
+		if (slippi_ftp_is_busy() || SlippiNetworkBroadcastIsBusy())
+			return false;
+
+		NetDisconnect();
+	}
+
+	if (!NetIsReady())
+	{
+		client.socket = -1;
+		server_sock = -1;
+
+		if (!gameState.inGame && NetCanRetryNow())
+		{
+			if (NetTryConnect(&gameState.inGame) == 0)
+			{
+				server_retries = 0;
+				last_link_check_ticks = read32(HW_TIMER);
+				return true;
+			}
+		}
+
+		mdelay(250);
+		return false;
+	}
+
+	return true;
+}
+
 /* SlippiNetworkHandlerThread()
  * This is the main loop for the server.
  *   - Initialize the server
@@ -534,6 +660,9 @@ static u32 SlippiNetworkHandlerThread(void *arg)
 {
 	while (1)
 	{
+		if (!ensureNetworkReady())
+			continue;
+
 		int status = getConnectionStatus();
 		switch (status)
 		{

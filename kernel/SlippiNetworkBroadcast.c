@@ -36,7 +36,9 @@ struct broadcast_msg
 } __attribute__((packed));
 
 // Broadcast socket state
-static int discover_sock ALIGNED(32);
+static int discover_sock ALIGNED(32) = -1;
+static u32 broadcast_gen = 0;
+static vu32 broadcast_busy = 0;
 static u32 broadcast_ts;
 static struct sockaddr_in discover ALIGNED(32) = {
 	.sin_family	= AF_INET,
@@ -47,6 +49,7 @@ static struct sockaddr_in discover ALIGNED(32) = {
 };
 
 
+bool SlippiNetworkBroadcastIsBusy(void) { return broadcast_busy != 0; }
 void reset_broadcast_timer(void) { broadcast_ts = read32(HW_TIMER); }
 void SlippiNetworkBroadcastShutdown() { thread_cancel(SlippiNetworkBroadcast_Thread, 0); }
 s32 SlippiNetworkBroadcastInit()
@@ -68,18 +71,38 @@ s32 startBroadcast()
 {
 	s32 res;
 
+	if (!NetIsReady())
+		return -1;
+
 	int nickLen = strlen(slippi_settings->nickname);
 	if (nickLen > 32) nickLen = 32;
 
 	// Prepare broadcast message buffer with console info
+	memset(&ready_msg, 0, sizeof(ready_msg));
 	memcpy(&ready_msg.cmd, &slip_ready, sizeof(slip_ready));
 	memcpy(&ready_msg.mac_addr, &wifi_mac_address, sizeof(wifi_mac_address));
 	memcpy(&ready_msg.nickname, slippi_settings->nickname, nickLen);
 
 	discover_sock = socket(top_fd, AF_INET, SOCK_DGRAM, IPPROTO_IP);
+	if (discover_sock < 0)
+	{
+		if (discover_sock == -39 || !NetCheckHostIp())
+			NetRequestReconnect();
+		return discover_sock;
+	}
 
 	// Start indicating our status to clients on the local network
 	res = connect(top_fd, discover_sock, (struct sockaddr *)&discover);
+	if (res < 0)
+	{
+		close(top_fd, discover_sock);
+		discover_sock = -1;
+		if (res == -39 || !NetCheckHostIp())
+			NetRequestReconnect();
+		return res;
+	}
+
+	broadcast_gen = NetGetGeneration();
 
 	// Initialize the broadcast message timer
 	broadcast_ts = read32(HW_TIMER);
@@ -95,11 +118,21 @@ s32 do_broadcast(void)
 {
 	s32 res;
 
-	if (TimerDiffSeconds(broadcast_ts) < BROADCAST_PERIOD)
+	if (discover_sock < 0 || !NetIsReady())
+		return -1;
+
+	if (TicksToSecs(read32(HW_TIMER) - broadcast_ts) < BROADCAST_PERIOD)
 		return 0;
 
 	res = sendto(top_fd, discover_sock, &ready_msg, sizeof(ready_msg), 0);
 	broadcast_ts = read32(HW_TIMER);
+	if (res < 0)
+	{
+		close(top_fd, discover_sock);
+		discover_sock = -1;
+		if (res == -39 || !NetCheckHostIp())
+			NetRequestReconnect();
+	}
 	return res;
 }
 
@@ -110,13 +143,33 @@ s32 do_broadcast(void)
 static u32 SlippiNetworkBroadcastHandlerThread(void *arg)
 {
 	int status;
-	startBroadcast();
 
 	while (1)
 	{
-		status = getConnectionStatus();
-		if (status != CONN_STATUS_CONNECTED)
-			do_broadcast();
+		if (!NetIsReady())
+		{
+			discover_sock = -1;
+			mdelay(THREAD_CYCLE_TIME_MS);
+			continue;
+		}
+
+		broadcast_busy = 1;
+		if (NetIsReady())
+		{
+			if (discover_sock < 0 || broadcast_gen != NetGetGeneration())
+			{
+				discover_sock = -1;
+				startBroadcast();
+			}
+
+			if (discover_sock >= 0)
+			{
+				status = getConnectionStatus();
+				if (status != CONN_STATUS_CONNECTED)
+					do_broadcast();
+			}
+		}
+		broadcast_busy = 0;
 		mdelay(THREAD_CYCLE_TIME_MS);
 	}
 	return 0;

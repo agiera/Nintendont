@@ -65,6 +65,7 @@ bool driveTimerSet;
 bool replaysLED;
 
 extern FATFS *devices[2];
+extern struct recordingState gameState;
 
 void SlippiFileWriterInit(bool led)
 {
@@ -483,6 +484,15 @@ static u32 SlippiHandlerThread(void *arg)
 					dbgprintf("SlippiFileWriter: Memory read overflow, cancelling FTP stream upload\r\n");
 					slippi_ftp_cancel_stream_upload();
 					ftp_streaming_this_game = false;
+				}
+				if (!gameState.inGame && ftp_remote_path[0] != '\0') {
+					if (hasFile) {
+						f_close(&currentFile);
+						hasFile = false;
+					}
+					if (ftp_enabled)
+						slippi_ftp_upload_diagnostics(ftp_remote_path);
+					ftp_remote_path[0] = '\0';
 				}
 			}
 

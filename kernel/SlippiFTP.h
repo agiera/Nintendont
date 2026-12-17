@@ -39,6 +39,7 @@ typedef struct {
 // Public function prototypes
 int slippi_ftp_init(void);
 void slippi_ftp_cleanup(void);
+bool slippi_ftp_is_busy(void);
 
 // Streaming upload functions
 int slippi_ftp_start_stream_upload(const char* local_path, const char* remote_path);
@@ -72,6 +73,11 @@ typedef struct {
     int local_available;
     u32 game_end_seen;
     slippi_ftp_tcp_diagnostics_t tcp;
+    int first_stall_err;
+    int net_ip_at_timeout;
+    int diag_stage;
+    int diag_result;
+    int diag_connect_err;
 } slippi_ftp_diagnostics_t;
 
 void slippi_ftp_reset_diagnostics(void);

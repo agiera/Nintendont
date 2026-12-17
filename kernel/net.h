@@ -139,6 +139,7 @@ enum {
 /* NWC, NCD ioctls() used for network initialization */
 
 #define IOCTL_NWC24_STARTUP		0x06
+#define IOCTL_NWC24_CLEANUP		0x07
 #define IOCTL_NCD_SETIFCONFIG3		0x03
 #define IOCTL_NCD_SETIFCONFIG4		0x04
 #define IOCTL_NCD_GETLINKSTATUS		0x07
@@ -147,7 +148,17 @@ enum {
 /* Function declarations */
 
 int NCDInit(void);
+void NetAllowReconnect(void);
+bool NetIsReady(void);
+u32 NetGetGeneration(void);
 u32 NetGetHostIp(void);
+bool NetCheckHostIp(void);
+void NetRequestReconnect(void);
+bool NetReconnectRequested(void);
+void NetMarkNotReady(void);
+void NetDisconnect(void);
+bool NetCanRetryNow(void);
+int NetTryConnect(const bool *abort_flag);
 void InitMacAddress(void);
 s32 socket(s32 fd, u32 domain, u32 type, u32 protocol);
 s32 close(s32 fd, s32 socket);

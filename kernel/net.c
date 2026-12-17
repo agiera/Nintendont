@@ -11,7 +11,7 @@
 #include "net.h"
 
 // File descriptor for the IOS socket driver, shared by all Slippi threads
-s32 top_fd ALIGNED(32);
+s32 top_fd ALIGNED(32) = -1;
 
 // Global state - Wi-Fi MAC address and current IP address
 u8 wifi_mac_address[6] ALIGNED(32) = { 0x00, 0x00, 0x00, 0x00, 0x00, 0x00 };
@@ -20,16 +20,232 @@ u32 current_ip_address ALIGNED(32) = 0x00000000;
 // Used by kernel/main.c
 u32 NetworkStarted;
 
+#define NET_BOOT_GRACE_SECS		15
+#define NET_RETRY_INTERVAL_SECS		10
+#define NWC24_STARTUP_RETRIES		10
+#define NWC24_RETRY_DELAY_MS		100
+#define GETHOSTID_POLL_RETRIES		40
+#define GETHOSTID_POLL_DELAY_MS		200
+
+static vu32 NetworkReady = 0;
+static vu32 NetworkReconnectRequested = 0;
+static vu32 net_generation = 0;
+static vu32 net_reconnect_allowed = 0;
+static u32 net_boot_ticks = 0;
+static bool net_boot_grace_done = false;
+static bool net_has_retried = false;
+static u32 net_last_retry_ticks = 0;
+
 // Device filenames bound to different IOS drivers
 static const char  kd_name[19] ALIGNED(32) = "/dev/net/kd/request";
 static const char ncd_name[19] ALIGNED(32) = "/dev/net/ncd/manage";
 static const char top_name[15] ALIGNED(32) = "/dev/net/ip/top";
 
+static bool is_valid_host_ip(u32 ip)
+{
+	/* IOCTL_SO_GETHOSTID returns big-endian IPv4 as s32, so 192.168.x.x has bit 31 set. */
+	return ip != 0 && ip < 0xFFFFFF00u;
+}
+
+static bool is_aborted(const bool *abort_flag)
+{
+	return abort_flag != NULL && *(const volatile bool *)abort_flag;
+}
+
+static void nwc24_cleanup(void)
+{
+	s32 kd_fd = IOS_Open(kd_name, 0);
+	if (kd_fd < 0)
+		return;
+
+	void *nwc_buf = heap_alloc_aligned(0, 32, 32);
+	if (nwc_buf != NULL) {
+		memset(nwc_buf, 0, 32);
+		IOS_Ioctl(kd_fd, IOCTL_NWC24_CLEANUP, 0, 0, nwc_buf, 32);
+		heap_free(0, nwc_buf);
+	}
+	IOS_Close(kd_fd);
+}
+
+static void nwc24_startup(const bool *abort_flag)
+{
+	s32 kd_fd = IOS_Open(kd_name, 0);
+	if (kd_fd < 0) {
+		dbgprintf("kd_fd: %i\n", kd_fd);
+		return;
+	}
+
+	void *nwc_buf = heap_alloc_aligned(0, 32, 32);
+	dbgprintf("kd_fd: %i\n", kd_fd);
+	if (nwc_buf != NULL) {
+		int i;
+		for (i = 0; i < NWC24_STARTUP_RETRIES; i++) {
+			if (is_aborted(abort_flag))
+				break;
+
+			s32 nwc_res = 0;
+			memset(nwc_buf, 0, 32);
+			s32 res = IOS_Ioctl(kd_fd, IOCTL_NWC24_STARTUP, 0, 0, nwc_buf, 32);
+			memcpy(&nwc_res, nwc_buf, sizeof(nwc_res));
+			dbgprintf("IOCTL_NWC24_STARTUP: %d (nwc=%d)\n", res, nwc_res);
+			if (res < 0 || nwc_res != -29)
+				break;
+			mdelay(NWC24_RETRY_DELAY_MS);
+		}
+		heap_free(0, nwc_buf);
+	}
+
+	IOS_Close(kd_fd);
+}
+
+void NetAllowReconnect(void)
+{
+	net_boot_ticks = read32(HW_TIMER);
+	net_boot_grace_done = false;
+	net_reconnect_allowed = 1;
+}
+
+bool NetIsReady(void)
+{
+	return NetworkReady != 0 && top_fd >= 0;
+}
+
+u32 NetGetGeneration(void)
+{
+	return net_generation;
+}
 
 u32 NetGetHostIp(void)
 {
 	return current_ip_address;
 }
+
+bool NetCheckHostIp(void)
+{
+	s32 fd = top_fd;
+	if (!NetworkReady || fd < 0)
+		return false;
+
+	u32 ip = (u32)IOS_Ioctl(fd, IOCTL_SO_GETHOSTID, 0, 0, 0, 0);
+	if (!is_valid_host_ip(ip))
+		return false;
+
+	current_ip_address = ip;
+	return true;
+}
+
+void NetRequestReconnect(void)
+{
+	NetworkReconnectRequested = 1;
+}
+
+bool NetReconnectRequested(void)
+{
+	return NetworkReconnectRequested != 0;
+}
+
+void NetMarkNotReady(void)
+{
+	NetworkReady = 0;
+}
+
+void NetDisconnect(void)
+{
+	NetworkReady = 0;
+	current_ip_address = 0;
+	s32 old_fd = top_fd;
+	top_fd = -1;
+	if (old_fd >= 0)
+		IOS_Close(old_fd);
+	nwc24_cleanup();
+	net_has_retried = false;
+}
+
+bool NetCanRetryNow(void)
+{
+	if (!net_reconnect_allowed)
+		return false;
+
+	if (!net_boot_grace_done) {
+		if (TicksToSecs(read32(HW_TIMER) - net_boot_ticks) < NET_BOOT_GRACE_SECS)
+			return false;
+		net_boot_grace_done = true;
+	}
+
+	if (!net_has_retried)
+		return true;
+
+	return TicksToSecs(read32(HW_TIMER) - net_last_retry_ticks) >= NET_RETRY_INTERVAL_SECS;
+}
+
+int NetTryConnect(const bool *abort_flag)
+{
+	if (is_aborted(abort_flag))
+		return -1;
+
+	if (top_fd >= 0)
+		NetDisconnect();
+
+	nwc24_startup(abort_flag);
+	if (is_aborted(abort_flag)) {
+		nwc24_cleanup();
+		return -1;
+	}
+
+	s32 fd = IOS_Open(top_name, 0);
+	dbgprintf("top_fd: %i\n", fd);
+	if (fd < 0) {
+		nwc24_cleanup();
+		if (!is_aborted(abort_flag)) {
+			net_last_retry_ticks = read32(HW_TIMER);
+			net_has_retried = true;
+		}
+		return -1;
+	}
+
+	s32 res = IOS_Ioctl(fd, IOCTL_SO_STARTUP, 0, 0, 0, 0);
+	dbgprintf("IOCTL_SO_STARTUP: %d\n", res);
+	if (res < 0) {
+		IOS_Close(fd);
+		nwc24_cleanup();
+		if (!is_aborted(abort_flag)) {
+			net_last_retry_ticks = read32(HW_TIMER);
+			net_has_retried = true;
+		}
+		return -1;
+	}
+
+	int i;
+	for (i = 0; i < GETHOSTID_POLL_RETRIES; i++) {
+		u32 ip = (u32)IOS_Ioctl(fd, IOCTL_SO_GETHOSTID, 0, 0, 0, 0);
+		dbgprintf("IOCTL_SO_GETHOSTID: 0x%x\n", ip);
+		if (is_valid_host_ip(ip)) {
+			current_ip_address = ip;
+			top_fd = fd;
+			net_generation++;
+			NetworkReconnectRequested = 0;
+			net_has_retried = false;
+			NetworkStarted = 1;
+			NetworkReady = 1;
+			return 0;
+		}
+
+		if (is_aborted(abort_flag))
+			break;
+		if (i + 1 < GETHOSTID_POLL_RETRIES)
+			mdelay(GETHOSTID_POLL_DELAY_MS);
+	}
+
+	IOS_Close(fd);
+	nwc24_cleanup();
+	current_ip_address = 0;
+	if (!is_aborted(abort_flag)) {
+		net_last_retry_ticks = read32(HW_TIMER);
+		net_has_retried = true;
+	}
+	return -1;
+}
+
 
 /* NCDInit()
  * Handles IOS network initialization, and needs to complete before any other
@@ -38,47 +254,13 @@ u32 NetGetHostIp(void)
  */
 int NCDInit(void)
 {
-	s32 res;
-
 	dbgprintf("entered NCDInit()\n");
 
-	/* NWC24 initialization. This happens in libogc, but do we actually
-	 * *need* to do this? Is NWC24 state somehow tied to whether or not
-	 * we can use the socket driver?
-	 *
-	 * NOTE: libogc checks the return value of this in order to determine
-	 * if NWC24 has started up correctly:
-	 *
-	 *	memcpy(&some_s32, nwc_buf, sizeof(some_s32));
-	 *	if (some_s32 == -29) retry;
-	 *	if (some_s32 == -15) already_started;
-	 */
-
-	s32 kd_fd = IOS_Open(kd_name, 0);
-	void *nwc_buf = heap_alloc_aligned(0, 32, 32);
-	dbgprintf("kd_fd: %i\n", kd_fd);
-
-	res = IOS_Ioctl(kd_fd, IOCTL_NWC24_STARTUP, 0, 0, nwc_buf, 32);
-	dbgprintf("IOCTL_NWC24_STARTUP: %d\n", res);
-	IOS_Close(kd_fd);
-	heap_free(0, nwc_buf);
-
-
-	/* Get a file descriptor for the IOS socket driver [to share with all
-	 * Slippi threads], then initialize the IOS socket driver.
-	 */
-
-	top_fd = IOS_Open(top_name, 0);
-	dbgprintf("top_fd: %i\n", top_fd);
-
-	res = IOS_Ioctl(top_fd, IOCTL_SO_STARTUP, 0, 0, 0, 0);
-	dbgprintf("IOCTL_SO_STARTUP: %d\n", res);
-
-	current_ip_address = IOS_Ioctl(top_fd, IOCTL_SO_GETHOSTID, 0, 0, 0, 0);
-	dbgprintf("IOCTL_SO_GETHOSTID: 0x%x\n", current_ip_address);
-
+	int ret = NetTryConnect(NULL);
 	NetworkStarted = 1;
-	return 0;
+	if (ret < 0)
+		net_has_retried = false;
+	return ret;
 }
 
 void InitMacAddress(void) {
@@ -378,6 +560,8 @@ s32 poll(s32 fd, struct pollsd *sds, s32 nsds, s32 timeout)
 
 	struct pollsd *psds = (struct pollsd*)heap_alloc_aligned(0,
 			(nsds * sizeof(struct pollsd)), 32);
+	if (psds == NULL)
+		return -1;
 
 	outv.ul[0] = 0;
 	outv.ul[1] = timeout;
