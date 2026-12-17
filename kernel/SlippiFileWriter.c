@@ -93,7 +93,7 @@ void SlippiFileWriterInit(bool led)
 		SlippiHandlerThread,
 		((u32 *)&__slippi_stack_addr),
 		((u32)(&__slippi_stack_size)),
-		0x78);
+		0x40);
 	dbgprintf("SlippiFileWriter: Thread created with ID %d\r\n", Slippi_Thread);
 	thread_continue(Slippi_Thread);
 	dbgprintf("SlippiFileWriter: Thread started, init complete\r\n");
@@ -419,14 +419,14 @@ static u32 SlippiHandlerThread(void *arg)
 	const bool use_usb = ConfigGetUseUSB() != 1;
 	bool ftp_enabled = (slippi_settings && ConfigGetConfig(NIN_CFG_SLIPPI_FTP) && ConfigGetConfig(NIN_CFG_NETWORK));
 	bool mounted = use_usb ? USBStorage_IsInserted_SlippiThread() : true;
-	bool ftp_backlogged = false;
+	u32 cycle_delay_ms = THREAD_CYCLE_TIME_MS;
 
 	while (1)
 	{
-		// Cycle time, look at const definition for more info. FTP-only catch-up uses the
-		// spectator thread's 1 ms cadence; USB writes keep 100 ms (disc-read contention).
-		mdelay(ftp_backlogged ? FTP_CATCHUP_CYCLE_TIME_MS : THREAD_CYCLE_TIME_MS);
-		ftp_backlogged = false;
+		// Cycle time, look at const definition for more info. FTP catch-up uses 1 ms;
+		// heavy USB backlogs use 10 ms to drain faster without starving disc reads.
+		mdelay(cycle_delay_ms);
+		cycle_delay_ms = THREAD_CYCLE_TIME_MS;
 
 		bool usb_ready = true;
 		if (use_usb)
@@ -633,8 +633,11 @@ static u32 SlippiHandlerThread(void *arg)
 		memReadPos += wrote;
 		writtenByteCount += wrote;
 
-		ftp_backlogged = ftp_streaming_this_game && !hasFile &&
-			SlippiRestoreReadPos() - memReadPos >= READ_BUF_SIZE;
+		u64 remaining_backlog = SlippiRestoreReadPos() - memReadPos;
+		if (ftp_streaming_this_game && !hasFile && remaining_backlog >= READ_BUF_SIZE)
+			cycle_delay_ms = FTP_CATCHUP_CYCLE_TIME_MS;
+		else if (hasFile && remaining_backlog >= 65536)
+			cycle_delay_ms = 10;
 
 		if (reader.lastReadResult.isGameEnd) 
 		{
