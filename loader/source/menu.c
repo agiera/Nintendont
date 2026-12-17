@@ -168,6 +168,15 @@ static const char *desc_networking[] = {
 	"in order to use this feature.",
 	NULL
 };
+static const char *desc_network_failsafe[] = {
+	"Wait for a Wi-Fi or Ethernet",
+	"connection before booting the",
+	"game.",
+	"",
+	"Press B while waiting to",
+	"cancel and open Settings.",
+	NULL
+};
 static const char *desc_slippi_replays[] = {
 	"Write Slippi replays to a",
 	"secondary storage device.",
@@ -974,6 +983,8 @@ static const char *const *GetSettingsDescription(const MenuCtx *ctx)
 		switch (ctx->settings.posX) {
 		case NIN_SLIPPI_NETWORKING: 
 			return desc_networking;
+		case NIN_SLIPPI_NETWORK_FAILSAFE:
+			return desc_network_failsafe;
 		case NIN_SLIPPI_REPLAYS: 
 			return desc_slippi_replays;
 		case NIN_SLIPPI_REPLAYS_LED:
@@ -1093,7 +1104,7 @@ static void Menu_Settings_InputHandler(MenuCtx *ctx)
 			else if (ctx->settings.posX == NIN_SLIPPI_BLANK_1 || ctx->settings.posX == NIN_SLIPPI_BLANK_2)
 			{
 				// Blank spots are skipped
-				ctx->settings.posX = NIN_SLIPPI_DYNAMIC_CODES_START - 3;
+				ctx->settings.posX = NIN_SLIPPI_CUSTOM_CODES;
 			}
 
 			// Skip replays led line if replays are off
@@ -1276,6 +1287,9 @@ static void Menu_Settings_InputHandler(MenuCtx *ctx)
 			case NIN_SLIPPI_NETWORKING:
 				ncfg->Config ^= (NIN_CFG_NETWORK);
 				break;
+			case NIN_SLIPPI_NETWORK_FAILSAFE:
+				ncfg->Config ^= (NIN_CFG_NETWORK_FAILSAFE);
+				break;
 			case NIN_SLIPPI_REPLAYS:
 				ncfg->Config ^= (NIN_CFG_SLIPPI_REPLAYS);
 				break;
@@ -1453,6 +1467,11 @@ static void Menu_Settings_Redraw(MenuCtx *ctx)
 				"%-18s:%-4s", "Slippi Networking", (ncfg->Config & (NIN_CFG_NETWORK)) ? "Yes" : "No ");
 		ListLoopIndex++;
 
+		// Network Failsafe
+		PrintFormat(MENU_SIZE, BLACK, MENU_POS_X + SETTINGS_X_START, SettingY(ListLoopIndex),
+				"%-18s:%-4s", "Network Failsafe", (ncfg->Config & (NIN_CFG_NETWORK_FAILSAFE)) ? "On " : "Off");
+		ListLoopIndex++;
+
 		// Slippi Replays
 		PrintFormat(MENU_SIZE, BLACK, MENU_POS_X + SETTINGS_X_START, SettingY(ListLoopIndex),
 				"%-18s:%-4s", "Slippi Replays", (ncfg->Config & (NIN_CFG_SLIPPI_REPLAYS)) ? "Yes" : "No ");
@@ -1572,7 +1591,7 @@ static void PrintDevInfo(void)
  * - 2 == go back and save settings (UNUSED)
  * - 3 == game selected and save settings
  */
-static int Menu_GameSelection(void)
+static int Menu_GameSelection(bool startInSettings)
 {
 	ShowLoadingScreen();
 
@@ -1626,6 +1645,14 @@ static int Menu_GameSelection(void)
 	ctx.pages.selected = 0;
 	ctx.pages.count = 2;
 	ctx.pages.pages = allPages;
+
+	if (startInSettings)
+	{
+		ctx.menuMode = 1;
+		ctx.pages.index = 0;
+		ctx.pages.selected = allPages[0].ID;
+		ctx.settings.posX = NIN_SLIPPI_NETWORK_FAILSAFE;
+	}
 
 	// Set the default game
 	u32 i;
@@ -1796,11 +1823,20 @@ static int Menu_GameSelection(void)
  * Select the source device and game.
  * @return TRUE to save settings; FALSE if no settings have been changed.
  */
-bool Menu_DeviceSelection(void)
+bool Menu_DeviceSelection(bool startInSettings)
 {
 	// Need to draw the menu the first time.
 	bool res = false;
 	bool redraw = true;
+
+	if (startInSettings)
+	{
+		UseSD = (ncfg->UseUSB) == 0;
+		int ret = Menu_GameSelection(true);
+		if (ret & 2) res = true;
+		if (ret & 1) return res;
+	}
+
 	while (1)
 	{
 		// Align to a frame, update controllers
@@ -1830,7 +1866,7 @@ bool Menu_DeviceSelection(void)
 		// Select a device and move into game selection menu
 		if (FPAD_OK(0))
 		{
-			int ret = Menu_GameSelection();
+			int ret = Menu_GameSelection(false);
 			if (ret & 2) res = true;
 			if (ret & 1) break;
 			redraw = true;

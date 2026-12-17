@@ -143,7 +143,7 @@ static inline int FPAD_##Key##_Repeat(MenuCtx *ctx) \
  * Select the source device and game.
  * @return TRUE to save settings; FALSE if no settings have been changed.
  */
-bool Menu_DeviceSelection(void);
+bool Menu_DeviceSelection(bool startInSettings);
 
 /**
  * Show a single message screen.
@@ -206,6 +206,7 @@ typedef enum {
  */
 void PrintLoadKernelError(LoadKernelError_t iosErr, int err);
 
+extern u32 Shutdown;
 void SetShutdown(void);
 void HandleWiiMoteEvent(s32 chan);
 void ReconfigVideo( GXRModeObj *vidmode );

@@ -500,6 +500,128 @@ static u32 PrepareSlippiRTC(void)
 }
 
 
+static void SaveNinCFG(void)
+{
+	// TODO: If the boot device is the same as the game device,
+	// don't write it twice.
+	gprintf("Attempting to save settings...\r\n");
+
+	// Write config to the boot device, which is loaded on next launch.
+	FIL cfg;
+	FRESULT res;
+	if (f_open_char(&cfg, "/slippi_nincfg.bin", FA_WRITE|FA_OPEN_ALWAYS) == FR_OK)
+	{
+		gprintf("Boot device settings file open successful.\r\n");
+		// Reserve space in the file.
+		if (f_size(&cfg) < sizeof(NIN_CFG)) {
+			f_expand(&cfg, sizeof(NIN_CFG), 1);
+		}
+
+		// Write slippi_nincfg.bin
+		UINT wrote;
+		res = f_write(&cfg, ncfg, sizeof(NIN_CFG), &wrote);
+		gprintf("Boot device write result: %d\r\n", res);
+		f_close(&cfg);
+	}
+
+	// Write config to the game device, used by the Nintendont kernel.
+	char ConfigPath[35];
+	snprintf(ConfigPath, sizeof(ConfigPath), "%s:/slippi_nincfg.bin", GetRootDevice());
+	if (f_open_char(&cfg, ConfigPath, FA_WRITE|FA_OPEN_ALWAYS) == FR_OK)
+	{
+		gprintf("Game device settings file open successful.\r\n");
+
+		// Reserve space in the file.
+		if (f_size(&cfg) < sizeof(NIN_CFG)) {
+			f_expand(&cfg, sizeof(NIN_CFG), 1);
+		}
+
+		// Write slippi_nincfg.bin
+		UINT wrote;
+		res = f_write(&cfg, ncfg, sizeof(NIN_CFG), &wrote);
+		gprintf("Game device write result: %d\r\n", res);
+		f_close(&cfg);
+	}
+
+	FlushDevices();
+}
+
+static bool WaitForNetworkFailsafe(void)
+{
+	static u32 failsafe_req_id = 0;
+	u32 frame = 0;
+	u32 last_attempts = 0;
+	bool first_draw = true;
+
+	failsafe_req_id++;
+	*(vu32*)(NET_FAILSAFE_CMD_PPC + 0x04) = failsafe_req_id;
+	__asm__ volatile("sync" ::: "memory");
+	*(vu32*)(NET_FAILSAFE_CMD_PPC + 0x00) = NET_FAILSAFE_CMD_START;
+	__asm__ volatile("sync" ::: "memory");
+
+	while (1)
+	{
+		VIDEO_WaitVSync();
+		FPAD_Update();
+		if (Shutdown)
+		{
+			*(vu32*)(NET_FAILSAFE_CMD_PPC + 0x00) = NET_FAILSAFE_CMD_CANCEL;
+			__asm__ volatile("sync" ::: "memory");
+			LoaderShutdown();
+		}
+
+		if (FPAD_Cancel(0))
+		{
+			*(vu32*)(NET_FAILSAFE_CMD_PPC + 0x00) = NET_FAILSAFE_CMD_CANCEL;
+			__asm__ volatile("sync" ::: "memory");
+			return false;
+		}
+
+		u32 state = *(vu32*)(NET_FAILSAFE_STATE_PPC + 0x00);
+		u32 ack_id = *(vu32*)(NET_FAILSAFE_STATE_PPC + 0x04);
+		u32 attempts = *(vu32*)(NET_FAILSAFE_STATE_PPC + 0x08);
+		u32 ip = *(vu32*)(NET_FAILSAFE_STATE_PPC + 0x0C);
+
+		if (ack_id == failsafe_req_id && state == NET_FAILSAFE_STATE_CONNECTED)
+		{
+			gprintf("Network Failsafe connected: %u.%u.%u.%u\r\n",
+				(ip >> 24) & 0xFF, (ip >> 16) & 0xFF,
+				(ip >> 8) & 0xFF, ip & 0xFF);
+			return true;
+		}
+
+		if (first_draw || (ack_id == failsafe_req_id && attempts != last_attempts) || (frame % 30) == 0)
+		{
+			u32 dots = ((frame / 30) % 3) + 1;
+
+			first_draw = false;
+			if (ack_id == failsafe_req_id)
+				last_attempts = attempts;
+
+			ClearScreen();
+			PrintBuildInfo();
+			PrintButtonActions(NULL, NULL, "Settings", NULL);
+			PrintFormat(DEFAULT_SIZE, BLACK, MENU_POS_X, MENU_POS_Y + 20*6,
+				"Network Failsafe: Waiting for network%.*s", (int)dots, "...");
+			if (ack_id == failsafe_req_id && attempts > 0)
+			{
+				PrintFormat(DEFAULT_SIZE, BLACK, MENU_POS_X, MENU_POS_Y + 20*8,
+					"Checking Wi-Fi / Ethernet (attempt %u)", attempts);
+			}
+			else
+			{
+				PrintFormat(DEFAULT_SIZE, BLACK, MENU_POS_X, MENU_POS_Y + 20*8,
+					"Checking Wi-Fi / Ethernet...");
+			}
+			PrintFormat(DEFAULT_SIZE, BLACK, MENU_POS_X, MENU_POS_Y + 20*10,
+				"Press B to go to Settings");
+			GRRLIB_Render();
+			ClearScreen();
+		}
+		frame++;
+	}
+}
+
 static char dev_es[] ATTRIBUTE_ALIGN(32) = "/dev/es";
 
 extern vu32 FoundVersion;
@@ -629,6 +751,10 @@ int main(int argc, char **argv)
 	__ES_Close();
 	memset( STATUS, 0, 0x20 );
 	DCFlushRange( STATUS, 0x20 );
+
+	//clear network failsafe handshake buffers
+	memset((void*)0x930033C0, 0, 0x40);
+	DCFlushRange((void*)0x930033C0, 0x40);
 
 	//make sure kernel doesnt reload
 	*(vu32*)0x93003420 = 0;
@@ -775,17 +901,44 @@ int main(int argc, char **argv)
 
 	// Not autobooting - loop in game selection GUI
 	bool SaveSettings = false;
-	if(!(ncfg->Config & NIN_CFG_AUTO_BOOT))
+	bool autoBoot = (ncfg->Config & NIN_CFG_AUTO_BOOT) != 0;
+	bool startInSettings = false;
+	while (1)
 	{
-		SaveSettings = Menu_DeviceSelection();
-	}
-	// Otherwise, autoboot
-	else
-	{
-		gprintf("Autobooting:\"%s\"\r\n", ncfg->GamePath );
-		PrintBuildInfo();
-		GRRLIB_Render();
-		ClearScreen();
+		if (!autoBoot)
+		{
+			if (Menu_DeviceSelection(startInSettings))
+				SaveSettings = true;
+			startInSettings = false;
+		}
+		// Otherwise, autoboot
+		else
+		{
+			gprintf("Autobooting:\"%s\"\r\n", ncfg->GamePath );
+			PrintBuildInfo();
+			GRRLIB_Render();
+			ClearScreen();
+		}
+
+		if (SaveSettings && (ncfg->Config & NIN_CFG_NETWORK_FAILSAFE))
+		{
+			SaveNinCFG();
+			if (memcmp(ncfg->GamePath, "di", 3) != 0)
+				SaveSettings = false;
+		}
+
+		if (ncfg->Config & NIN_CFG_NETWORK_FAILSAFE)
+		{
+			if (!WaitForNetworkFailsafe())
+			{
+				autoBoot = false;
+				argsboot = false;
+				startInSettings = true;
+				continue;
+			}
+		}
+
+		break;
 	}
 
 	// Init DI and set correct ID if needed
@@ -827,48 +980,7 @@ int main(int argc, char **argv)
 
 	if(SaveSettings)
 	{
-		// TODO: If the boot device is the same as the game device,
-		// don't write it twice.
-		gprintf("Attempting to save settings...\r\n");
-
-		// Write config to the boot device, which is loaded on next launch.
-		FIL cfg;
-		FRESULT res;
-		if (f_open_char(&cfg, "/slippi_nincfg.bin", FA_WRITE|FA_OPEN_ALWAYS) == FR_OK)
-		{
-			gprintf("Boot device settings file open successful.\r\n");
-			// Reserve space in the file.
-			if (f_size(&cfg) < sizeof(NIN_CFG)) {
-				f_expand(&cfg, sizeof(NIN_CFG), 1);
-			}
-
-			// Write slippi_nincfg.bin
-			UINT wrote;
-			res = f_write(&cfg, ncfg, sizeof(NIN_CFG), &wrote);
-			gprintf("Boot device write result: %d\r\n", res);
-			f_close(&cfg);
-		}
-
-		// Write config to the game device, used by the Nintendont kernel.
-		char ConfigPath[35];
-		snprintf(ConfigPath, sizeof(ConfigPath), "%s:/slippi_nincfg.bin", GetRootDevice());
-		if (f_open_char(&cfg, ConfigPath, FA_WRITE|FA_OPEN_ALWAYS) == FR_OK)
-		{
-			gprintf("Game device settings file open successful.\r\n");
-
-			// Reserve space in the file.
-			if (f_size(&cfg) < sizeof(NIN_CFG)) {
-				f_expand(&cfg, sizeof(NIN_CFG), 1);
-			}
-
-			// Write slippi_nincfg.bin
-			UINT wrote;
-			res = f_write(&cfg, ncfg, sizeof(NIN_CFG), &wrote);
-			gprintf("Game device write result: %d\r\n", res);
-			f_close(&cfg);
-		}
-
-		FlushDevices();
+		SaveNinCFG();
 	}
 
 	// Get multi-game and region code information.

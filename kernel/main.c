@@ -57,6 +57,7 @@ Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301, USA.
 // BSS/stack geometry from the linkerscript
 extern char __bss_start, __bss_end;
 extern char __di_stack_addr, __di_stack_size;
+extern char __net_failsafe_stack_addr, __net_failsafe_stack_size;
 
 // Reference to SD sector count
 extern u32 sd_s_cnt;
@@ -107,6 +108,99 @@ u32 slippi_use_port_a = 0;
 bool access_led = false;
 vu32 sdhc_log_enabled = 0;
 
+// Pre-boot Network Failsafe worker state (active during LOADER_SIGNAL)
+static volatile u32 fs_req_cmd = NET_FAILSAFE_CMD_IDLE;
+static volatile u32 fs_req_id = 0;
+static volatile bool fs_abort = false;
+static volatile bool fs_shutdown = false;
+static volatile bool fs_thread_alive = false;
+static u32 fs_thread_id = 0;
+
+static void NetFailsafeWriteState(u32 state, u32 ack_id, u32 attempts, u32 ip)
+{
+	write32(NET_FAILSAFE_STATE_ARM + 0x00, state);
+	write32(NET_FAILSAFE_STATE_ARM + 0x04, ack_id);
+	write32(NET_FAILSAFE_STATE_ARM + 0x08, attempts);
+	write32(NET_FAILSAFE_STATE_ARM + 0x0C, ip);
+	sync_after_write((void*)NET_FAILSAFE_STATE_ARM, 0x20);
+}
+
+static u32 NetFailsafeThread(void *arg)
+{
+	u32 handled_id = 0;
+
+	while (!fs_shutdown)
+	{
+		u32 rid = fs_req_id;
+		if (fs_req_cmd == NET_FAILSAFE_CMD_START && rid != 0 && rid != handled_id)
+		{
+			u32 attempt = 0;
+			bool connected = false;
+
+			handled_id = rid;
+			fs_abort = false;
+
+			if (fs_req_cmd != NET_FAILSAFE_CMD_START || fs_req_id != rid)
+				continue;
+
+			while (!fs_shutdown && !fs_abort && fs_req_cmd == NET_FAILSAFE_CMD_START && fs_req_id == rid)
+			{
+				u32 i;
+
+				attempt++;
+				NetFailsafeWriteState(NET_FAILSAFE_STATE_CONNECTING, rid, attempt, 0);
+
+				if (NetIsReady() && NetCheckHostIp())
+				{
+					connected = true;
+					break;
+				}
+
+				if (NetTryConnect((const bool *)&fs_abort) == 0)
+				{
+					if (!fs_shutdown && !fs_abort && fs_req_cmd == NET_FAILSAFE_CMD_START && fs_req_id == rid)
+					{
+						connected = true;
+						break;
+					}
+					NetDisconnect();
+					break;
+				}
+
+				for (i = 0; i < 20; i++)
+				{
+					if (fs_shutdown || fs_abort || fs_req_cmd != NET_FAILSAFE_CMD_START || fs_req_id != rid)
+						break;
+					mdelay(100);
+				}
+			}
+
+			if (connected && !fs_shutdown && !fs_abort && fs_req_cmd == NET_FAILSAFE_CMD_START && fs_req_id == rid)
+			{
+				NetFailsafeWriteState(NET_FAILSAFE_STATE_CONNECTED, rid, attempt, NetGetHostIp());
+			}
+			else
+			{
+				if (NetIsReady())
+					NetDisconnect();
+				NetFailsafeWriteState(NET_FAILSAFE_STATE_CANCELLED, rid, attempt, 0);
+			}
+		}
+		else
+		{
+			if (fs_req_cmd == NET_FAILSAFE_CMD_CANCEL && NetIsReady())
+			{
+				NetDisconnect();
+				NetFailsafeWriteState(NET_FAILSAFE_STATE_CANCELLED, fs_req_id, 0, 0);
+			}
+			mdelay(20);
+		}
+	}
+
+	fs_thread_alive = false;
+	return 0;
+}
+
 // ----------------------------------------------------------------------------
 
 // The kernel entrypoint
@@ -144,6 +238,9 @@ int _main( int argc, char *argv[] )
 	//Early HID for loader
 	HIDInit();
 
+	memset32((void*)NET_FAILSAFE_STATE_ARM, 0, 0x20);
+	sync_after_write((void*)NET_FAILSAFE_STATE_ARM, 0x20);
+
 /* LOADER_SIGNAL BOOT STAGE
  * I think we block here until the user has decided to boot a game.
  */
@@ -156,6 +253,7 @@ int _main( int argc, char *argv[] )
 	clear32(HW_GPIO_DIR, GPIO_POWER);
 	set32(HW_GPIO_OWNER, GPIO_POWER);
 
+	bool exit_to_loader = false;
 	// loader running, selects games
 	while(1)
 	{
@@ -167,13 +265,63 @@ int _main( int argc, char *argv[] )
 			if(reset_status == 0x0DEA)
 				break; //game selected
 			else if(reset_status == 0x1DEA)
-				goto WaitForExit;
+			{
+				exit_to_loader = true;
+				break;
+			}
 			write32(RESET_STATUS, 0);
 			sync_after_write((void*)RESET_STATUS, 0x20);
 		}
+
+		sync_before_read((void*)NET_FAILSAFE_CMD_ARM, 0x20);
+		u32 fs_cmd = read32(NET_FAILSAFE_CMD_ARM + 0x00);
+		u32 fs_rid = read32(NET_FAILSAFE_CMD_ARM + 0x04);
+		if (fs_cmd == NET_FAILSAFE_CMD_START && fs_rid != 0)
+		{
+			if (!fs_thread_alive && !fs_shutdown)
+			{
+				fs_req_id = fs_rid;
+				fs_req_cmd = NET_FAILSAFE_CMD_START;
+				fs_abort = false;
+				fs_thread_alive = true;
+				fs_thread_id = do_thread_create(
+					NetFailsafeThread,
+					((u32*)&__net_failsafe_stack_addr),
+					((u32)(&__net_failsafe_stack_size)),
+					0x50
+				);
+				thread_continue(fs_thread_id);
+			}
+			else if (fs_rid != fs_req_id)
+			{
+				fs_req_id = fs_rid;
+				fs_req_cmd = NET_FAILSAFE_CMD_START;
+				fs_abort = true;
+			}
+		}
+		else if (fs_cmd == NET_FAILSAFE_CMD_CANCEL)
+		{
+			fs_req_cmd = NET_FAILSAFE_CMD_CANCEL;
+			fs_abort = true;
+		}
+
 		HIDUpdateRegisters(1);
 		udelay(20);
 		cc_ahbMemFlush(1);
+	}
+
+	if (fs_thread_alive)
+	{
+		fs_shutdown = true;
+		fs_abort = true;
+		while (fs_thread_alive)
+			mdelay(10);
+	}
+	if (exit_to_loader)
+	{
+		if (NetIsReady())
+			NetDisconnect();
+		goto WaitForExit;
 	}
 
 	// get time from loader
@@ -312,16 +460,33 @@ int _main( int argc, char *argv[] )
  */
 	InitMacAddress();
 	u32 UseNetwork = ConfigGetConfig(NIN_CFG_NETWORK);
+	u32 UseNetworkFailsafe = ConfigGetConfig(NIN_CFG_NETWORK_FAILSAFE);
 	if (UseNetwork == 1)
 	{
 		BootStatus(NETWORK_INIT, s_size, s_cnt);
-		NCDInit();
+		if (!NetIsReady() || !NetCheckHostIp())
+		{
+			if (UseNetworkFailsafe == 1)
+			{
+				while (NCDInit() < 0)
+					mdelay(2000);
+			}
+			else
+			{
+				NCDInit();
+			}
+		}
 		NetworkStarted = 1;
 		SlippiNetworkInit();
 #ifdef SLIPPI_DEBUG
 		SlippiDebugInit();
 #endif
 		SlippiNetworkBroadcastInit();
+	}
+	else if (NetIsReady())
+	{
+		NetDisconnect();
+		NetworkStarted = 0;
 	}
 
 /* CONFIG_INIT BOOT STAGE

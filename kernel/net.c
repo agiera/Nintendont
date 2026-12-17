@@ -26,6 +26,11 @@ static const char ncd_name[19] ALIGNED(32) = "/dev/net/ncd/manage";
 static const char top_name[15] ALIGNED(32) = "/dev/net/ip/top";
 
 
+u32 NetGetHostIp(void)
+{
+	return current_ip_address;
+}
+
 /* NCDInit()
  * Handles IOS network initialization, and needs to complete before any other
  * attempt to deal with sockets. It should ultimately prepare top_fd for use
