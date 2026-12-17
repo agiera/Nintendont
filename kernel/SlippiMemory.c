@@ -24,6 +24,25 @@ volatile u64 SlipMemCursor = 0x0000000000000000;
 // Global state: the current state of recording
 struct recordingState gameState ALIGNED(32);
 
+enum
+{
+	MEM_F_EXPECT_CMD = 0,
+	MEM_F_TABLE_LEN,
+	MEM_F_TABLE_BODY,
+	MEM_F_PAYLOAD,
+};
+
+static struct
+{
+	u8 state;
+	u8 cmd;
+	u16 remaining;
+	u16 table_left;
+	u8 triplet[3];
+	u8 triplet_len;
+	u16 sizes[256];
+} memFraming;
+
 u16 getPayloadSize(SlpGameReader *reader, u8 command);
 void setPayloadSizes(SlpGameReader *reader, u32 readPos);
 void resetMetadata(SlpGameReader *reader);
@@ -36,6 +55,7 @@ void updateMetadata(SlpGameReader *reader, u8 *message, u32 messageLength);
 void SlippiMemoryInit() { 
 	SlipMemClear(); 
 	memset(&gameState, 0, sizeof(struct recordingState));
+	memset(&memFraming, 0, sizeof(memFraming));
 }
 
 
@@ -47,7 +67,8 @@ void SlippiMemoryInit() {
  */
 void SlippiMemoryWrite(const u8 *buf, u32 len)
 {
-	u32 normalizedCursor = SlipMemCursor % SLIPMEM_SIZE;
+	u64 writeBase = SlipMemCursor;
+	u32 normalizedCursor = writeBase % SLIPMEM_SIZE;
 
 	if ((normalizedCursor + len) > SLIPMEM_SIZE)
 	{
@@ -62,23 +83,102 @@ void SlippiMemoryWrite(const u8 *buf, u32 len)
 		memcpy(&SlipMem[normalizedCursor], buf, len);
 	}
 
-	// Keep track of individual matches by checking commands
-	u8 command = SlipMem[normalizedCursor];
-	if (command == SLP_CMD_RECEIVE_COMMANDS)
+	// Track individual matches with a persistent byte framer because EXI DMA
+	// writes are not message-aligned and can split or batch Slippi commands.
+	u32 i;
+	for (i = 0; i < len; i++)
 	{
-		gameState.baseCursor = SlipMemCursor;
-		gameState.inGame = true;
-		dbgprintf("Match %08x started at baseCursor=0x%08x\r\n", 
-				gameState.matchID, (u32)gameState.baseCursor);
-	}
-	if (command == SLP_CMD_RECEIVE_GAME_END)
-	{
-		gameState.inGame = false;
-		gameState.matchID += 1;
+		u8 byte = buf[i];
+		switch (memFraming.state)
+		{
+		case MEM_F_EXPECT_CMD:
+			if (byte == SLP_CMD_RECEIVE_COMMANDS)
+			{
+				memset(memFraming.sizes, 0, sizeof(memFraming.sizes));
+				memFraming.triplet_len = 0;
+				gameState.baseCursor = writeBase + i;
+				gameState.inGame = true;
+				dbgprintf("Match %08x started at baseCursor=0x%08x\r\n",
+						gameState.matchID, (u32)gameState.baseCursor);
+				memFraming.state = MEM_F_TABLE_LEN;
+				memFraming.table_left = 0;
+			}
+			else if (byte == SLP_CMD_RECEIVE_GAME_END)
+			{
+				u16 size = memFraming.sizes[SLP_CMD_RECEIVE_GAME_END];
+				if (size == 0)
+				{
+					gameState.inGame = false;
+					gameState.matchID += 1;
+				}
+				else
+				{
+					memFraming.cmd = byte;
+					memFraming.remaining = size;
+					memFraming.state = MEM_F_PAYLOAD;
+				}
+			}
+			else
+			{
+				u16 size = memFraming.sizes[byte];
+				if (size == 0)
+				{
+					memFraming.state = MEM_F_EXPECT_CMD;
+				}
+				else
+				{
+					memFraming.cmd = byte;
+					memFraming.remaining = size;
+					memFraming.state = MEM_F_PAYLOAD;
+				}
+			}
+			break;
+
+		case MEM_F_TABLE_LEN:
+			if (byte)
+			{
+				memFraming.sizes[SLP_CMD_RECEIVE_COMMANDS] = byte;
+				memFraming.table_left = (u16)(byte - 1);
+				memFraming.state = memFraming.table_left ? MEM_F_TABLE_BODY : MEM_F_EXPECT_CMD;
+			}
+			else
+			{
+				memFraming.state = MEM_F_EXPECT_CMD;
+			}
+			break;
+
+		case MEM_F_TABLE_BODY:
+			memFraming.triplet[memFraming.triplet_len++] = byte;
+			if (memFraming.triplet_len == 3)
+			{
+				memFraming.sizes[memFraming.triplet[0]] =
+					((u16)memFraming.triplet[1] << 8) | memFraming.triplet[2];
+				memFraming.triplet_len = 0;
+			}
+			if (--memFraming.table_left == 0)
+				memFraming.state = MEM_F_EXPECT_CMD;
+			break;
+
+		case MEM_F_PAYLOAD:
+			if (--memFraming.remaining == 0)
+			{
+				if (memFraming.cmd == SLP_CMD_RECEIVE_GAME_END)
+				{
+					gameState.inGame = false;
+					gameState.matchID += 1;
+				}
+				memFraming.state = MEM_F_EXPECT_CMD;
+			}
+			break;
+
+		default:
+			memFraming.state = MEM_F_EXPECT_CMD;
+			break;
+		}
 	}
 
-	// Always increment the global write cursor
-	SlipMemCursor += len;
+	// Always increment the global write cursor after updating gameState
+	SlipMemCursor = writeBase + len;
 }
 
 
@@ -99,7 +199,8 @@ SlpMemError SlippiMemoryRead(SlpGameReader *reader, u8 *buf, u32 bufLen, u64 rea
 	reader->lastReadResult.isNewGame = false;
 
 	// Return an error code if the read will overflow
-	u64 posDiff = SlipMemCursor - readPos;
+	u64 writeCursor = SlipMemCursor;
+	u64 posDiff = writeCursor - readPos;
 	if (posDiff >= SLIPMEM_SIZE)
 		return SLP_READ_OVERFLOW;
 
@@ -107,8 +208,9 @@ SlpMemError SlippiMemoryRead(SlpGameReader *reader, u8 *buf, u32 bufLen, u64 rea
 	SlpMemError errCode = SLP_MEM_OK;
 
 	// Only read messages if we're behind the global write cursor
-	while (readPos != SlipMemCursor)
+	while (readPos < writeCursor)
 	{
+		u64 avail = writeCursor - readPos;
 		// Update our read cursor and read the current command
 		u32 normalizedReadPos = readPos % SLIPMEM_SIZE;
 		u8 command = SlipMem[normalizedReadPos];
@@ -121,9 +223,14 @@ SlpMemError SlippiMemoryRead(SlpGameReader *reader, u8 *buf, u32 bufLen, u64 rea
 			break;
 		}
 
-		// Detect a new recording session; setup payload sizes
+		// Detect a new recording session; setup payload sizes once full 0x35 is available
 		if (command == SLP_CMD_RECEIVE_COMMANDS)
 		{
+			if (avail < 2)
+				break;
+			u8 length = SlipMem[(normalizedReadPos + 1) % SLIPMEM_SIZE];
+			if (avail < (u64)length + 1)
+				break;
 			reader->lastReadResult.isNewGame = true;
 			resetMetadata(reader);
 			setPayloadSizes(reader, normalizedReadPos);
@@ -142,6 +249,10 @@ SlpMemError SlippiMemoryRead(SlpGameReader *reader, u8 *buf, u32 bufLen, u64 rea
 
 		// Calculate the number of bytes to read from the buffer
 		u16 bytesToRead = payloadSize + 1;
+
+		// Wait if an EXI DMA write split this message partway through
+		if (avail < bytesToRead)
+			break;
 
 		// Stop reading if we are going to overflow the user's buffer
 		if ((bytesRead + bytesToRead) > bufLen)
@@ -230,21 +341,22 @@ void updateMetadata(SlpGameReader *reader, u8 *message, u32 messageLength)
 void setPayloadSizes(SlpGameReader *reader, u32 readPos)
 {
 	// Clear previous payloadSizes
-	memset(reader->payloadSizes, 0, PAYLOAD_SIZES_BUFFER_SIZE);
+	memset(reader->payloadSizes, 0, sizeof(reader->payloadSizes));
 
-	u8 *payload = &SlipMem[readPos + 1];
-	u8 length = payload[0];
+	u8 length = SlipMem[(readPos + 1) % SLIPMEM_SIZE];
 
 	// Indicate the length of the SLP_CMD_RECEIVE_COMMANDS payload
 	reader->payloadSizes[SLP_CMD_RECEIVE_COMMANDS] = length;
 
 	// Each structure is three bytes (u8 command, u16 size)
-	int i = 1;
-	while (i < length)
+	u32 i = 1;
+	while (i + 2 < length)
 	{
 		// Go through the receive commands payload and set up other commands
-		u8 commandByte = payload[i];
-		u16 commandPayloadSize = payload[i + 1] << 8 | payload[i + 2];
+		u8 commandByte = SlipMem[(readPos + 1 + i) % SLIPMEM_SIZE];
+		u16 commandPayloadSize =
+			(SlipMem[(readPos + 1 + i + 1) % SLIPMEM_SIZE] << 8) |
+			SlipMem[(readPos + 1 + i + 2) % SLIPMEM_SIZE];
 		reader->payloadSizes[commandByte] = commandPayloadSize;
 
 		// dbgprintf("Index: 0x%02X, Size: 0x%02X\r\n",
