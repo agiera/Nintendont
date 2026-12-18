@@ -3448,6 +3448,22 @@ void DoPatches( char *Buffer, u32 Length, u32 DiscOffset )
 				dbgprintf("Patch:[ControllerMetadata] pattern NOT found at 0x%08X (got 0x%08X)\r\n",
 					padOriginPost, read32(padOriginPost));
 			}
+
+			// PADRead epilogue hook — re-triggers PADReset on CSS for ports
+			// marked stale outside CSS or deferred by the 1-per-frame cap.
+			// The instruction at 0x0034DD94 is: mr r3, r20 (0x7E83A378).
+			u32 padReadPost = 0x0034DD94;
+			if (read32(padReadPost) == 0x7E83A378)
+			{
+				u32 cssHookAddr = PatchCopy(PADReadMetadataCssTrigger, PADReadMetadataCssTrigger_size);
+				PatchBL(cssHookAddr, padReadPost);
+				dbgprintf("Patch:[ControllerMetadata] CSS trigger applied in PADRead (0x%08X)\r\n", padReadPost);
+			}
+			else
+			{
+				dbgprintf("Patch:[ControllerMetadata] PADRead pattern NOT found at 0x%08X (got 0x%08X)\r\n",
+					padReadPost, read32(padReadPost));
+			}
 		}
 	}
 

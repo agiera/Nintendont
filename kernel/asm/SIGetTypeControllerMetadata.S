@@ -4,6 +4,17 @@
 #  Hooked inside PADOriginCallback at 0x0034CF4C via PatchBL.
 #  Replaces "lwz r31, -0x5A68(r13)" (load ResettingChan).
 #
+#  Hardened probe behavior:
+#    1. Scene gate: ONLY executes SI metadata reads on VS CSS (major=0x02, minor=0x00)
+#       or Training CSS (major=0x1C, minor=0x00). On any other scene, marks the port
+#       TAG_STALE, clears n_chunks/attempts, and sets bit (1 << ch) in
+#       GOFF_PENDING_MASK so PADReadMetadataCssTrigger re-triggers it on CSS.
+#    2. Global 1-per-frame cap: across all 4 channels and retries, refuses to run SI
+#       work more than once per Melee frame (MELEE_FRAME_CTR) and more often than
+#       once per ~16.67 ms (FRAME_COOLDOWN_TICKS). Excess channels are marked TAG_STALE
+#       and added to GOFF_PENDING_MASK to be triggered on subsequent CSS frames.
+#    3. Replug re-arm & MAX_ATTEMPTS=2 cap on CSS.
+#
 #  Sends CMD 0xA000, reads response. Every response has:
 #    byte 0: total number of SI transfers (1-8)
 #    byte 1: which transfer this is (0-based, 0-7)
@@ -12,9 +23,16 @@
 #  Each chunk is 80 bytes; data starts at byte 2 (78 data bytes/chunk).
 #  Max total data = 8 * 78 = 624 bytes.
 #
+#  Global shared header layout (EXTRA_DATA_BASE +0x00..+0x1F):
+#    +0x000  last_frame      u32  (MELEE_FRAME_CTR of last global SI-work run)
+#    +0x004  last_tb_hi      u32  (timebase hi of last global SI-work run)
+#    +0x008  last_tb_lo      u32  (timebase lo of last global SI-work run)
+#    +0x00C  pending_mask    u32  (bit (1 << ch) set when ch needs probing on CSS)
+#    +0x010  have_probed_any u32  (0 before first global probe, 1 after)
+#
 #  Per-channel shared memory layout (base +0x20, stride 0x2B0):
-#    +0x000  tag        u32   (TAG_OK / TAG_NODATA / TAG_IN_PROGRESS / error tags)
-#    +0x004  calls      u32   (monotonic "data ready" counter)
+#    +0x000  tag        u32   (TAG_OK / TAG_NODATA / TAG_IN_PROGRESS / TAG_STALE / error tags)
+#    +0x004  calls      u32   (monotonic "callback entered" counter)
 #    +0x008  n_chunks   u32   (number of 80-byte chunks, 1-8)
 #    +0x00C  dbg_comcsr u32   (raw COMCSR value on error/completion)
 #    +0x010  chunk[0]   80 bytes  (raw CMD 0xA000 response)
@@ -32,33 +50,47 @@
 #
 #  Chan N base = EXTRA_DATA_BASE + 0x20 + (N * 0x2B0)
 
-.set SI_HW_COMCSR,       0xCD806434
-.set SI_HW_IO_BUF,       0xCD806480
-.set EXTRA_DATA_BASE,    0xD3080000
+.set SI_HW_COMCSR,        0xCD806434
+.set SI_HW_IO_BUF,        0xCD806480
+.set EXTRA_DATA_BASE,     0xD3080000
+.set MELEE_CURRENT_SCENE, 0x80479D30
+.set MELEE_FRAME_CTR,     0x804D7420
+
+.set GOFF_LAST_FRAME,     0x00
+.set GOFF_LAST_TB_HI,     0x04
+.set GOFF_LAST_TB_LO,     0x08
+.set GOFF_PENDING_MASK,   0x0C
+.set GOFF_HAVE_PROBED_ANY,0x10
+
+.set SCENE_VS_MODE,       0x02
+.set SCENE_TRAINING_MODE, 0x1C
 
 .set CHAN_BASE_OFF,       0x20
 .set CHAN_STRIDE,         0x02B0   # 688 bytes per channel
-.set XOFF_TAG,           0x00
-.set XOFF_CALLS,         0x04
-.set XOFF_NCHUNKS,       0x08
-.set XOFF_DBG_COMCSR,    0x0C
-.set XOFF_CHUNKS,        0x10     # 8 chunks × 80 bytes = 640 (0x280)
-.set XOFF_DBG_IOBUF0,    0x290
-.set XOFF_DBG_CMDIDX,    0x294
-.set XOFF_ATTEMPTS,      0x298    # number of SI-work runs; hook fast-exits when >= MAX_ATTEMPTS
-.set XOFF_LAST_TB_HI,    0x29C
-.set XOFF_LAST_TB_LO,    0x2A0
-.set XOFF_REARMS,        0x2A4
-.set XOFF_RUNS,          0x2A8
+.set XOFF_TAG,            0x00
+.set XOFF_CALLS,          0x04
+.set XOFF_NCHUNKS,        0x08
+.set XOFF_DBG_COMCSR,     0x0C
+.set XOFF_CHUNKS,         0x10     # 8 chunks × 80 bytes = 640 (0x280)
+.set XOFF_DBG_IOBUF0,     0x290
+.set XOFF_DBG_CMDIDX,     0x294
+.set XOFF_ATTEMPTS,       0x298    # number of SI-work runs; hook fast-exits when >= MAX_ATTEMPTS
+.set XOFF_LAST_TB_HI,     0x29C
+.set XOFF_LAST_TB_LO,     0x2A0
+.set XOFF_REARMS,         0x2A4
+.set XOFF_RUNS,           0x2A8
 .set CHUNK_SIZE,          80
 .set MAX_CHUNKS,          8
 .set MAX_ATTEMPTS,        2
 # ~0.5 s at the Wii's 60.75 MHz timebase (~0.75 s at GC 40.5 MHz).
 .set REARM_GAP_TICKS,     0x01CF7C58
+# ~16.67 ms (1 frame) at the Wii's 60.75 MHz timebase.
+.set FRAME_COOLDOWN_TICKS,0x000F7324
 
 .set TAG_OK,              0xCA110000
 .set TAG_NODATA,          0xCA110001
 .set TAG_IN_PROGRESS,     0xCA110002
+.set TAG_STALE,           0xCA110003
 
 SIGetTypeControllerMetadata:
     lwz     r31, -0x5A68(r13)
@@ -68,8 +100,8 @@ SIGetTypeControllerMetadata:
     mfcr    r5
     stw     r5, 40(r1)          # save CR before any compare
 
-    cmpwi   r31, 3
-    bgt     .Learly_restore     # channels > 3: restore CR/r5 and return
+    cmplwi  r31, 3
+    bgt     .Learly_restore     # channels outside 0..3: restore CR/r5 and return
 
     stw     r6, 12(r1)
     stw     r7, 16(r1)
@@ -85,6 +117,36 @@ SIGetTypeControllerMetadata:
     addi    r6, r6, CHAN_BASE_OFF
     add     r5, r5, r6
 
+    # Scene gate: ONLY probe on VS CSS (major=0x02, minor=0x00) or
+    # Training CSS (major=0x1C, minor=0x00). Any plug/origin event outside CSS
+    # invalidates stale metadata and queues this port in GOFF_PENDING_MASK.
+    lis     r6, MELEE_CURRENT_SCENE@h
+    ori     r6, r6, MELEE_CURRENT_SCENE@l
+    lbz     r9, 0(r6)               # major_scene
+    lbz     r10, 3(r6)              # minor_scene
+    cmpwi   r10, 0
+    bne     .Lmark_stale
+    cmpwi   r9, SCENE_VS_MODE
+    beq     .Lscene_ok
+    cmpwi   r9, SCENE_TRAINING_MODE
+    beq     .Lscene_ok
+
+.Lmark_stale:
+    lis     r9, TAG_STALE@h
+    ori     r9, r9, TAG_STALE@l
+    stw     r9, XOFF_TAG(r5)
+    li      r9, 0
+    stw     r9, XOFF_NCHUNKS(r5)
+    stw     r9, XOFF_ATTEMPTS(r5)
+    lis     r6, EXTRA_DATA_BASE@h
+    li      r9, 1
+    slw     r9, r9, r31
+    lwz     r10, GOFF_PENDING_MASK(r6)
+    or      r10, r10, r9
+    stw     r10, GOFF_PENDING_MASK(r6)
+    b       .Lcap_exit
+
+.Lscene_ok:
     # Re-arm the attempt cap on a replug. The SDK retry storm fires this
     # callback on consecutive frames, while an unplugged channel never reaches
     # PADOriginCallback, so a quiet gap since the previous callback means a
@@ -132,6 +194,67 @@ SIGetTypeControllerMetadata:
     lwz     r9, XOFF_ATTEMPTS(r5)
     cmpwi   r9, MAX_ATTEMPTS
     bge     .Lcap_exit
+
+    # Global 1-per-frame guard across all 4 ports and retries:
+    # If another channel (or an earlier probe) already ran SI metadata work in
+    # the same Melee frame or within FRAME_COOLDOWN_TICKS (~16.67 ms), defer
+    # this channel via GOFF_PENDING_MASK without touching SI or bumping attempts.
+    lis     r6, EXTRA_DATA_BASE@h
+    lis     r9, MELEE_FRAME_CTR@h
+    ori     r9, r9, MELEE_FRAME_CTR@l
+    lwz     r12, 0(r9)              # cur_frame
+
+    lwz     r9, GOFF_HAVE_PROBED_ANY(r6)
+    cmpwi   r9, 0
+    beq     .Lglobal_ok
+
+    cmpwi   r12, 0
+    beq     .Lcheck_global_tb
+    lwz     r9, GOFF_LAST_FRAME(r6)
+    cmpw    r12, r9
+    beq     .Ldefer_frame
+
+.Lcheck_global_tb:
+    lwz     r9, GOFF_LAST_TB_HI(r6)
+    lwz     r10, GOFF_LAST_TB_LO(r6)
+    subf    r9, r9, r7              # d_hi = tb_hi - last_tb_hi
+    subf    r11, r10, r8            # d_lo = tb_lo - last_tb_lo (mod 2^32)
+    cmpwi   r9, 0
+    beq     .Lcmp_global_tb
+    cmpwi   r9, 1
+    bne     .Lglobal_ok             # >= 2^32 ticks apart (or wrapped)
+    cmplw   r8, r10
+    bge     .Lglobal_ok
+.Lcmp_global_tb:
+    lis     r9, FRAME_COOLDOWN_TICKS@h
+    ori     r9, r9, FRAME_COOLDOWN_TICKS@l
+    cmplw   r11, r9
+    blt     .Ldefer_frame
+    b       .Lglobal_ok
+
+.Ldefer_frame:
+    lis     r9, TAG_STALE@h
+    ori     r9, r9, TAG_STALE@l
+    stw     r9, XOFF_TAG(r5)
+    li      r9, 0
+    stw     r9, XOFF_NCHUNKS(r5)
+    li      r9, 1
+    slw     r9, r9, r31
+    lwz     r10, GOFF_PENDING_MASK(r6)
+    or      r10, r10, r9
+    stw     r10, GOFF_PENDING_MASK(r6)
+    b       .Lcap_exit
+
+.Lglobal_ok:
+    stw     r12, GOFF_LAST_FRAME(r6)
+    stw     r7, GOFF_LAST_TB_HI(r6)
+    stw     r8, GOFF_LAST_TB_LO(r6)
+    li      r9, 1
+    stw     r9, GOFF_HAVE_PROBED_ANY(r6)
+    slw     r9, r9, r31
+    lwz     r10, GOFF_PENDING_MASK(r6)
+    andc    r10, r10, r9
+    stw     r10, GOFF_PENDING_MASK(r6)
 
     # Starting an actual probe sequence: mark state as in-progress so
     # readers never treat previous successful data as current.
