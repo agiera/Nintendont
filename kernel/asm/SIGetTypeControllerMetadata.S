@@ -51,6 +51,7 @@
 #  Chan N base = EXTRA_DATA_BASE + 0x20 + (N * 0x2B0)
 
 .set SI_HW_COMCSR,        0xCD806434
+.set SI_HW_SR,            0xCD806438
 .set SI_HW_IO_BUF,        0xCD806480
 .set EXTRA_DATA_BASE,     0xD3080000
 .set MELEE_CURRENT_SCENE, 0x80479D30
@@ -268,6 +269,13 @@ SIGetTypeControllerMetadata:
     lis     r6, SI_HW_COMCSR@h
     ori     r6, r6, SI_HW_COMCSR@l
 
+    # Save entry COMCSR interrupt masks (TCINTMSK=0x40000000, RDSTINTMSK=0x08000000)
+    # in unused stack slot 44(r1) so .Lrestore preserves them intact.
+    lwz     r7, 0(r6)
+    eieio
+    andis.  r9, r7, 0x4800
+    stw     r9, 44(r1)
+
     # === Drain any in-flight transfer ===
     li      r10, 0
 .Ldrain_loop:
@@ -456,13 +464,20 @@ SIGetTypeControllerMetadata:
     stw     r9, XOFF_TAG(r5)
 
 .Lrestore:
-    # Restore SI error state to entry: on entry COMERR/TCINT are clean
-    # (PADOriginCallback was invoked with error=0 and the SDK ISR cleared
-    # TCINT before dispatch), so unconditionally W1C both bits in COMCSR.
-    # This prevents any sticky COMERR from our CMD 0xA0 probes from
-    # being observed by the SDK's subsequent SIEnablePolling.
-    lis     r9, 0xA000              # 0x80000000 (TCINT W1C) | 0x20000000 (COMERR W1C)
-    stw     r9, 0(r6)
+    # Clear only this channel's W1C error nibble in SI_SR (0xCD806438 = 4(r6))
+    # so the read-only COMERR summary bit in COMCSR clears cleanly without
+    # touching other channels or setting bit 31 (WR).
+    lis     r9, 0x0F00
+    slwi    r10, r31, 3             # shift = ch * 8
+    srw     r9, r9, r10             # 0x0F000000 >> (ch * 8)
+    stw     r9, 4(r6)               # SI_HW_SR
+    eieio
+
+    # Clear TCINT (W1C) while restoring entry TCINTMSK | RDSTINTMSK from 44(r1),
+    # leaving RDSTINT (bit 28, W1C) = 0 so pending read-status IRQs survive.
+    lwz     r9, 44(r1)
+    oris    r9, r9, 0x8000          # TCINT W1C | saved masks
+    stw     r9, 0(r6)               # SI_HW_COMCSR
     eieio
 
     # Bump attempt counter (only on paths that actually did SI work).
