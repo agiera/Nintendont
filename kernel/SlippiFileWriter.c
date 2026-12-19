@@ -675,6 +675,7 @@ static u32 SlippiHandlerThread(void *arg)
 	char backlogQueuePath[FTP_QUEUE_PATH_MAX];
 	u32 backlogSentOffset = 0;
 	bool backlogActive = false;
+	bool backlogMayExist = true;
 	ftp_remote_path[0] = '\0';
 	spoolFileName[0] = '\0';
 	ftpQueuePath[0] = '\0';
@@ -709,6 +710,7 @@ static u32 SlippiHandlerThread(void *arg)
 			backlogRecord.offset = backlogSentOffset;
 			saveFtpQueueRecord(backlogQueuePath, &backlogRecord);
 			backlogActive = false;
+			backlogMayExist = true;
 		}
 
 		bool usb_ready = storage_enabled;
@@ -740,16 +742,18 @@ static u32 SlippiHandlerThread(void *arg)
 				hasSpoolFile = false;
 				mounted = false;
 				usb_ready = false;
+				backlogMayExist = false;
 			}
 			else if (!mounted && !failedToMount)
 			{
 				if (f_mount_char(devices[1], "usb:", 1) == FR_OK)
 				{
-					// ignore anything already in the buffer. users should not expect to record a
-					// game if the usb device is inserted after game start.
-					memReadPos = SlippiRestoreReadPos();
+					// Ignore pre-mount buffer bytes only when no live FTP stream is active.
+					if (!ftp_streaming_this_game)
+						memReadPos = SlippiRestoreReadPos();
 
 					mounted = true;
+					backlogMayExist = true;
 				}
 				else
 				{
@@ -998,10 +1002,16 @@ static u32 SlippiHandlerThread(void *arg)
 			u32 retryCooldownMs = (backlogRecord.attempts >= 3) ? 30000 : 5000;
 			if (storage_enabled && usb_ready && !gameState.inGame && !dual_spool_this_game &&
 				!ftp_streaming_this_game && ftp_enabled && !backlogActive &&
+				backlogMayExist && NetIsReady() &&
 				(!backlogRetryTimer || TicksToMs(read32(HW_TIMER) - backlogRetryTimer) >= retryCooldownMs))
 			{
-				if (findNewestFtpQueue(backlogQueuePath, sizeof(backlogQueuePath)) &&
-					loadFtpQueueRecord(backlogQueuePath, &backlogRecord) == 0)
+				if (!findNewestFtpQueue(backlogQueuePath, sizeof(backlogQueuePath)))
+				{
+					backlogMayExist = false;
+					backlogRetryTimer = 0;
+					backlogRecord.attempts = 0;
+				}
+				else if (loadFtpQueueRecord(backlogQueuePath, &backlogRecord) == 0)
 				{
 					FRESULT openResult = f_open_secondary_drive(
 						&backlogFile, backlogRecord.local_path, FA_READ);
@@ -1068,6 +1078,7 @@ static u32 SlippiHandlerThread(void *arg)
 					backlogRecord.offset = backlogSentOffset;
 					saveFtpQueueRecord(backlogQueuePath, &backlogRecord);
 					backlogActive = false;
+					backlogMayExist = true;
 					backlogRetryTimer = read32(HW_TIMER);
 				}
 				else if (backlogSentOffset == f_size(&backlogFile))
@@ -1086,6 +1097,7 @@ static u32 SlippiHandlerThread(void *arg)
 							backlogRecord.attempts++;
 						backlogRecord.offset = backlogSentOffset;
 						saveFtpQueueRecord(backlogQueuePath, &backlogRecord);
+						backlogMayExist = true;
 						backlogRetryTimer = read32(HW_TIMER);
 					}
 					backlogActive = false;
@@ -1384,6 +1396,7 @@ static u32 SlippiHandlerThread(void *arg)
 						if (dual_spool_this_game && spoolFinalized && currentQueueAvailable) {
 							// Leave the completed .ftpq marker for the inGame-preemptible
 							// idle drainer so a slow upload cannot block the next match.
+							backlogMayExist = true;
 							backlogRetryTimer = 0;
 							cycle_delay_ms = 10;
 							dbgprintf("SlippiHandlerThread: Deferring completed spool upload to backlog drainer (%s)\r\n", ftp_remote_path);
