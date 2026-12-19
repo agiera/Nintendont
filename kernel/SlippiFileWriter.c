@@ -613,14 +613,17 @@ static u32 buildSlpFooter(u8 *footer, SlpGameReader *reader)
 	return writePos;
 }
 
-static void completeFileWithFooter(FIL *file, const u8 *footer, u32 writePos, u32 writtenByteCount)
+static bool completeFileWithFooter(FIL *file, const u8 *footer, u32 writePos, u32 writtenByteCount)
 {
-	u32 wrote;
-	f_write(file, footer, writePos, &wrote);
-
-	f_lseek(file, 11);
-	f_write(file, &writtenByteCount, 4, &wrote);
-	f_sync(file);
+	UINT wrote = 0;
+	if (f_write(file, footer, writePos, &wrote) != FR_OK || wrote != writePos)
+		return false;
+	if (f_lseek(file, 11) != FR_OK)
+		return false;
+	wrote = 0;
+	if (f_write(file, &writtenByteCount, 4, &wrote) != FR_OK || wrote != 4)
+		return false;
+	return f_sync(file) == FR_OK;
 }
 
 static u32 SlippiHandlerThread(void *arg)
@@ -1190,6 +1193,19 @@ static u32 SlippiHandlerThread(void *arg)
 				static u8 footer[FOOTER_BUFFER_LENGTH];
 				u32 writePos = buildSlpFooter(&footer[0], &reader);
 
+				// Finalize and close the local .slp before any spool finish or FTP
+				// drain/SHUT_WR wait so a quick power-off or USB pull cannot leave it unclosed.
+				if (hasFile && storage_enabled && (!use_usb || mounted))
+				{
+					bool footerOk = completeFileWithFooter(&currentFile, footer, writePos, writtenByteCount);
+					dbgprintf("SlippiHandlerThread: File synced (%d), about to close\r\n", footerOk ? 1 : 0);
+
+					FRESULT closeResult = f_close(&currentFile);
+					hasFile = false;
+					slpFinalized = footerOk && (closeResult == FR_OK);
+					dbgprintf("SlippiHandlerThread: File close result: %d\r\n", closeResult);
+				}
+
 				if (dual_spool_this_game && hasSpoolFile && spoolHealthy)
 				{
 					if (writeSlpzToSpool(footer, writePos, false) < 0 ||
@@ -1261,16 +1277,6 @@ static u32 SlippiHandlerThread(void *arg)
 					FRESULT spoolCloseResult = f_close(&spoolFile);
 					hasSpoolFile = false;
 					dbgprintf("SlippiHandlerThread: Spool file close result: %d\r\n", spoolCloseResult);
-				}
-				if (hasFile && storage_enabled && (!use_usb || mounted))
-				{
-					completeFileWithFooter(&currentFile, footer, writePos, writtenByteCount);
-					dbgprintf("SlippiHandlerThread: File synced, about to close\r\n");
-					
-					FRESULT closeResult = f_close(&currentFile);
-					hasFile = false;
-					slpFinalized = true;
-					dbgprintf("SlippiHandlerThread: File close result: %d\r\n", closeResult);
 				}
 				if (storage_enabled && (!use_usb || mounted))
 				{
