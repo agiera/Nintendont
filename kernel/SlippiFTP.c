@@ -1676,19 +1676,29 @@ static int slippi_ftp_upload_diagnostics_impl(const char* remote_path) {
 	if (strlen(remote_path) + sizeof(".diag.json") > sizeof(filename))
 		return SLIPPI_FTP_ERROR;
 	_sprintf(filename, "%s.diag.json", remote_path);
+	sync_before_read((void*)0x13003000, 0x20);
+	u32 ios_raw = read32(0x13003000);
+	u32 ios_ver = (ios_raw >> 16) & 0xFFFFu;
+	u32 ios_rev = ios_raw & 0xFFFFu;
 	len = _sprintf(payload,
-		"{\"version\":2,\"bytes_sent\":%u,\"stalls\":%u,\"max_stall_ms\":%u,"
+		"{\"version\":3,\"bytes_sent\":%u,\"stalls\":%u,\"max_stall_ms\":%u,"
 		"\"max_backlog\":%u,\"last_socket_error\":%d,\"start_result\":%d,"
 		"\"cancel_reason\":%d,\"footer_result\":%d,\"finish_result\":%d,"
 		"\"fallback_result\":%d,\"local_available\":%d,\"game_end_seen\":%u,"
 		"\"tcp\":{\"mss_start\":%u,\"mss_min\":%u,\"raises\":%u,"
-		"\"raise_result\":%d,\"mss_after_raise\":%u},",
+		"\"raise_result\":%d,\"mss_after_raise\":%u},"
+		"\"storage\":{\"usb_ready\":%u,\"slp_ok\":%u,\"spool_ok\":%u,"
+		"\"usb_max_write_ms\":%u,\"pending_ftpq_count\":%u},"
+		"\"ios_ver\":%u,\"ios_rev\":%u,\"rtc_epoch_suspect\":%u,",
 		diagnostics.bytes_sent, diagnostics.stalls, diagnostics.max_stall_ms,
 		diagnostics.max_backlog, diagnostics.last_socket_error, diagnostics.start_result,
 		diagnostics.cancel_reason, diagnostics.footer_result, diagnostics.finish_result,
 		diagnostics.fallback_result, diagnostics.local_available, diagnostics.game_end_seen,
 		diagnostics.tcp.mss_start, diagnostics.tcp.mss_min, diagnostics.tcp.raises,
-		diagnostics.tcp.raise_result, diagnostics.tcp.mss_after_raise);
+		diagnostics.tcp.raise_result, diagnostics.tcp.mss_after_raise,
+		diagnostics.usb_ready, diagnostics.slp_ok, diagnostics.spool_ok,
+		diagnostics.usb_max_write_ms, diagnostics.pending_ftpq_count,
+		ios_ver, ios_rev, diagnostics.rtc_epoch_suspect);
 #if SLIPPI_LAG_MODE != SLIPPI_LAG_MODE_OFF
 	{
 		const SlippiLagSummary *ls = SlippiLagGetSummary();

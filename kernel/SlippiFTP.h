@@ -85,6 +85,12 @@ typedef struct {
     int diag_stage;
     int diag_result;
     int diag_connect_err;
+    u32 usb_max_write_ms;
+    u32 pending_ftpq_count;
+    u8 usb_ready;
+    u8 slp_ok;
+    u8 spool_ok;
+    u8 rtc_epoch_suspect;
 } slippi_ftp_diagnostics_t;
 
 void slippi_ftp_reset_diagnostics(void);

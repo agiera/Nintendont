@@ -204,12 +204,22 @@ static void generateSlpzFileName(const char *slpPath, char *slpzPath, u32 pathLe
 	memcpy(slpzPath + prefixLen + stemLen, ".slpz", 6);
 }
 
+static void recordUsbWriteDuration(u32 startTicks)
+{
+	u32 ms = TicksToMs(read32(HW_TIMER) - startTicks);
+	slippi_ftp_diagnostics_t *diag = slippi_ftp_get_diagnostics();
+	if (ms > diag->usb_max_write_ms)
+		diag->usb_max_write_ms = ms;
+}
+
 static int spoolFileSink(const u8 *data, u32 len)
 {
 	UINT wrote = 0;
+	u32 writeStart = read32(HW_TIMER);
 	SlippiLagUsbBegin();
 	FRESULT res = f_write(&spoolFile, data, len, &wrote);
 	SlippiLagUsbEnd();
+	recordUsbWriteDuration(writeStart);
 	if (res != FR_OK || wrote != len)
 		return -1;
 	return 0;
@@ -224,9 +234,11 @@ static int writeSlpzToSpool(const u8 *data, u32 len, bool syncFile)
 		return -1;
 	if (!syncFile)
 		return 0;
+	u32 syncStart = read32(HW_TIMER);
 	SlippiLagUsbBegin();
 	FRESULT syncRes = f_sync(&spoolFile);
 	SlippiLagUsbEnd();
+	recordUsbWriteDuration(syncStart);
 	return syncRes == FR_OK ? 0 : -1;
 }
 
@@ -362,7 +374,7 @@ static int removeFtpQueueRecord(const char *queuePath)
 	return f_unlink(widePath) == FR_OK ? 0 : -1;
 }
 
-static int findNewestFtpQueue(char *queuePath, u32 pathLen)
+static int findNewestFtpQueue(char *queuePath, u32 pathLen, u32 *outCount)
 {
 	static DIR directory;
 	static FILINFO info;
@@ -370,7 +382,10 @@ static int findNewestFtpQueue(char *queuePath, u32 pathLen)
 	char newest[FTP_QUEUE_PATH_MAX];
 	char candidate[FTP_QUEUE_PATH_MAX];
 	u32 bestAttempts = 0xFFFFFFFFu;
+	u32 count = 0;
 	const char *directoryPath = ConfigGetUseUSB() ? "sd:" SLIPPI_SLPZ_DIR : "usb:" SLIPPI_SLPZ_DIR;
+	if (outCount)
+		*outCount = 0;
 	newest[0] = '\0';
 	if (f_opendir_char(&directory, directoryPath) != FR_OK)
 		return 0;
@@ -399,8 +414,9 @@ static int findNewestFtpQueue(char *queuePath, u32 pathLen)
 		_sprintf(candidate, SLIPPI_SLPZ_DIR "/%s", filename);
 		if (loadFtpQueueRecord(candidate, &record) < 0 || !record.complete)
 			continue;
-		if (newest[0] == '\0' || record.attempts < bestAttempts ||
-		    (record.attempts == bestAttempts && strcmp(filename, newest) > 0))
+		count++;
+		if (queuePath && (newest[0] == '\0' || record.attempts < bestAttempts ||
+		    (record.attempts == bestAttempts && strcmp(filename, newest) > 0)))
 		{
 			bestAttempts = record.attempts;
 			memcpy(newest, filename, len + 1);
@@ -408,7 +424,10 @@ static int findNewestFtpQueue(char *queuePath, u32 pathLen)
 	}
 	f_closedir(&directory);
 
-	if (newest[0] == '\0' || sizeof(SLIPPI_SLPZ_DIR "/") - 1 + strlen(newest) >= pathLen)
+	if (outCount)
+		*outCount = count;
+	if (!queuePath || newest[0] == '\0' ||
+	    sizeof(SLIPPI_SLPZ_DIR "/") - 1 + strlen(newest) >= pathLen)
 		return 0;
 	_sprintf(queuePath, SLIPPI_SLPZ_DIR "/%s", newest);
 	return 1;
@@ -837,6 +856,8 @@ static u32 SlippiHandlerThread(void *arg)
 			}
 			slippi_ftp_reset_diagnostics();
 			gameStartTime = GetCurrentTime();
+			diagnostic->usb_ready = usb_ready ? 1 : 0;
+			diagnostic->rtc_epoch_suspect = (gameStartTime < 1577836800u) ? 1 : 0;
 			char *fileName = generateFileName(true);
 #if SLIPPI_LAG_MODE == SLIPPI_LAG_MODE_UNCOMPRESSED
 			dual_spool_this_game = false;
@@ -1005,7 +1026,7 @@ static u32 SlippiHandlerThread(void *arg)
 				backlogMayExist && NetIsReady() &&
 				(!backlogRetryTimer || TicksToMs(read32(HW_TIMER) - backlogRetryTimer) >= retryCooldownMs))
 			{
-				if (!findNewestFtpQueue(backlogQueuePath, sizeof(backlogQueuePath)))
+				if (!findNewestFtpQueue(backlogQueuePath, sizeof(backlogQueuePath), NULL))
 				{
 					backlogMayExist = false;
 					backlogRetryTimer = 0;
@@ -1132,8 +1153,10 @@ static u32 SlippiHandlerThread(void *arg)
 			if (hasFile)
 			{
 				UINT slpWrote = 0;
+				u32 writeStart = read32(HW_TIMER);
 				SlippiLagUsbBegin();
 				FRESULT writeResult = f_write(&currentFile, readBuf, wrote, &slpWrote);
+				recordUsbWriteDuration(writeStart);
 				if (replaysLED && writeResult == FR_OK && slpWrote > 0)
 					flashLED();
 				if (writeResult != FR_OK || slpWrote != wrote)
@@ -1156,7 +1179,11 @@ static u32 SlippiHandlerThread(void *arg)
 				else
 				{
 					if (doPeriodicSync)
+					{
+						u32 syncStart = read32(HW_TIMER);
 						f_sync(&currentFile);
+						recordUsbWriteDuration(syncStart);
+					}
 					SlippiLagUsbEnd();
 				}
 			}
@@ -1387,6 +1414,20 @@ static u32 SlippiHandlerThread(void *arg)
 
 					SlippiLagWriteCsvSecondary();
 
+					diagnostic->slp_ok = slpFinalized ? 1 : 0;
+					diagnostic->spool_ok = spoolFinalized ? 1 : 0;
+					if (backlogMayExist || (dual_spool_this_game && spoolFinalized &&
+						currentQueueAvailable && !ftp_streaming_this_game))
+					{
+						u32 pendingCount = 0;
+						findNewestFtpQueue(NULL, 0, &pendingCount);
+						diagnostic->pending_ftpq_count = pendingCount;
+					}
+					else
+					{
+						diagnostic->pending_ftpq_count = 0;
+					}
+
 					if (ftp_enabled && ftp_remote_path[0] != '\0') {
 						slippi_ftp_upload_diagnostics(ftp_remote_path);
 						diagnostics_uploaded = true;
@@ -1419,7 +1460,12 @@ static u32 SlippiHandlerThread(void *arg)
 					}
 				}
 				if (ftp_enabled && !diagnostics_uploaded && ftp_remote_path[0] != '\0')
+				{
+					diagnostic->slp_ok = slpFinalized ? 1 : 0;
+					diagnostic->spool_ok = spoolFinalized ? 1 : 0;
+					diagnostic->pending_ftpq_count = 0;
 					slippi_ftp_upload_diagnostics(ftp_remote_path);
+				}
 				writtenByteCount = 0;
 				hasFile = false;
 				hasSpoolFile = false;
