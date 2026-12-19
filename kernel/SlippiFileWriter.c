@@ -25,6 +25,8 @@ extern char *strrchr(const char *s, int c);
 #define THREAD_ERROR_TIME_MS 2000
 #define LED_FLASH_TIME_MS 1000
 #define FTP_SPOOL_SEND_LIMIT 10000
+#define SLIPPI_SLPZ_DIR "/slpz"
+#define USB_SYNC_INTERVAL_MS 2000
 
 #define FOOTER_BUFFER_LENGTH 2048
 
@@ -55,6 +57,7 @@ extern u8 wifi_mac_address[6]; // Used to identify replays
 
 // File object
 FIL currentFile;
+static FIL spoolFile;
 
 // vars for metadata generation
 u32 gameStartTime;
@@ -175,37 +178,51 @@ char *generateFileName(bool isNewFile)
 static void generateSlpzFileName(const char *slpPath, char *slpzPath, u32 pathLen)
 {
 	u32 len = strlen(slpPath);
-	if (len < 4 || strcmp(slpPath + len - 4, ".slp") != 0 || len + 1 >= pathLen)
+	u32 dirLen = strlen(SLIPPI_SLPZ_DIR);
+	u32 prefixLen = dirLen + 1;
+	u32 stemLen;
+	if (len <= 12 || strncmp(slpPath, "/Slippi/", 8) != 0 ||
+		strcmp(slpPath + len - 4, ".slp") != 0)
 	{
 		slpzPath[0] = '\0';
 		return;
 	}
 
-	memcpy(slpzPath, slpPath, len - 4);
-	memcpy(slpzPath + len - 4, ".slpz", 6);
+	stemLen = len - 12;
+	if (prefixLen + stemLen + 6 > pathLen)
+	{
+		slpzPath[0] = '\0';
+		return;
+	}
+
+	memcpy(slpzPath, SLIPPI_SLPZ_DIR, dirLen);
+	slpzPath[dirLen] = '/';
+	memcpy(slpzPath + prefixLen, slpPath + 8, stemLen);
+	memcpy(slpzPath + prefixLen + stemLen, ".slpz", 6);
 }
 
 static int spoolFileSink(const u8 *data, u32 len)
 {
-	extern FIL currentFile;
 	UINT wrote = 0;
 	SlippiLagUsbBegin();
-	FRESULT res = f_write(&currentFile, data, len, &wrote);
+	FRESULT res = f_write(&spoolFile, data, len, &wrote);
 	SlippiLagUsbEnd();
 	if (res != FR_OK || wrote != len)
 		return -1;
 	return 0;
 }
 
-static int writeSlpzToFile(const u8 *data, u32 len)
+static int writeSlpzToSpool(const u8 *data, u32 len, bool syncFile)
 {
 	SlippiLagCompBegin();
 	int compRes = slpz_write(data, len, spoolFileSink);
 	SlippiLagCompEnd();
 	if (compRes < 0)
 		return -1;
+	if (!syncFile)
+		return 0;
 	SlippiLagUsbBegin();
-	FRESULT syncRes = f_sync(&currentFile);
+	FRESULT syncRes = f_sync(&spoolFile);
 	SlippiLagUsbEnd();
 	return syncRes == FR_OK ? 0 : -1;
 }
@@ -306,7 +323,7 @@ static int loadFtpQueueRecord(const char *queuePath, SlippiFtpQueueRecord *recor
 	if (result != FR_OK || closeResult != FR_OK || read != sizeof(*record) ||
 		record->local_path[sizeof(record->local_path) - 1] != '\0' ||
 		record->remote_path[sizeof(record->remote_path) - 1] != '\0' ||
-		strncmp(record->local_path, "/Slippi/", 8) != 0 ||
+		strncmp(record->local_path, SLIPPI_SLPZ_DIR "/", sizeof(SLIPPI_SLPZ_DIR "/") - 1) != 0 ||
 		record->remote_path[0] == '\0' || record->complete > 1)
 		return -1;
 	return 0;
@@ -335,7 +352,7 @@ static int findNewestFtpQueue(char *queuePath, u32 pathLen)
 	static SlippiFtpQueueRecord record;
 	char newest[FTP_QUEUE_PATH_MAX];
 	char candidate[FTP_QUEUE_PATH_MAX];
-	const char *directoryPath = ConfigGetUseUSB() ? "sd:/Slippi" : "usb:/Slippi";
+	const char *directoryPath = ConfigGetUseUSB() ? "sd:" SLIPPI_SLPZ_DIR : "usb:" SLIPPI_SLPZ_DIR;
 	newest[0] = '\0';
 	if (f_opendir_char(&directory, directoryPath) != FR_OK)
 		return 0;
@@ -359,9 +376,9 @@ static int findNewestFtpQueue(char *queuePath, u32 pathLen)
 		filename[len] = '\0';
 		if (len <= 5 || strcmp(filename + len - 5, ".ftpq") != 0)
 			continue;
-		if (len + 8 >= sizeof(candidate))
+		if (sizeof(SLIPPI_SLPZ_DIR "/") - 1 + len >= sizeof(candidate))
 			continue;
-		_sprintf(candidate, "/Slippi/%s", filename);
+		_sprintf(candidate, SLIPPI_SLPZ_DIR "/%s", filename);
 		if (loadFtpQueueRecord(candidate, &record) < 0 || !record.complete)
 			continue;
 		if (newest[0] == '\0' || strcmp(filename, newest) > 0)
@@ -369,9 +386,9 @@ static int findNewestFtpQueue(char *queuePath, u32 pathLen)
 	}
 	f_closedir(&directory);
 
-	if (newest[0] == '\0' || strlen(newest) + 8 >= pathLen)
+	if (newest[0] == '\0' || sizeof(SLIPPI_SLPZ_DIR "/") - 1 + strlen(newest) >= pathLen)
 		return 0;
-	_sprintf(queuePath, "/Slippi/%s", newest);
+	_sprintf(queuePath, SLIPPI_SLPZ_DIR "/%s", newest);
 	return 1;
 }
 
@@ -596,15 +613,10 @@ static u32 buildSlpFooter(u8 *footer, SlpGameReader *reader)
 	return writePos;
 }
 
-void completeFile(FIL *file, SlpGameReader *reader, u32 writtenByteCount)
+static void completeFileWithFooter(FIL *file, const u8 *footer, u32 writePos, u32 writtenByteCount)
 {
-	static u8 footer[FOOTER_BUFFER_LENGTH];
-	u32 writePos = buildSlpFooter(footer, reader);
-
-	// Write footer
 	u32 wrote;
 	f_write(file, footer, writePos, &wrote);
-	f_sync(file);
 
 	f_lseek(file, 11);
 	f_write(file, &writtenByteCount, 4, &wrote);
@@ -628,6 +640,7 @@ static u32 SlippiHandlerThread(void *arg)
 	u32 spoolSentOffset = 0;
 	u32 ftpStartAttemptTimer = 0;
 	u32 backlogRetryTimer = 0;
+	u32 lastUsbSyncTimer = read32(HW_TIMER);
 	bool spoolFinalized = false;
 	bool spoolHealthy = false;
 	static SlippiFtpQueueRecord currentQueueRecord;
@@ -646,6 +659,7 @@ static u32 SlippiHandlerThread(void *arg)
 
 	bool failedToMount = false;
 	bool hasFile = false;
+	bool hasSpoolFile = false;
 	bool storage_enabled = ConfigGetConfig(NIN_CFG_SLIPPI_REPLAYS) != 0;
 	const bool use_usb = ConfigGetUseUSB() != 1;
 #if SLIPPI_LAG_MODE == SLIPPI_LAG_MODE_CONTROL
@@ -690,6 +704,7 @@ static u32 SlippiHandlerThread(void *arg)
 				}
 				dual_spool_this_game = false;
 				spoolHealthy = false;
+				spoolFinalized = false;
 				currentQueueAvailable = false;
 
 				if (mounted)
@@ -697,6 +712,7 @@ static u32 SlippiHandlerThread(void *arg)
 
 				failedToMount = false;
 				hasFile = false;
+				hasSpoolFile = false;
 				mounted = false;
 				usb_ready = false;
 			}
@@ -748,6 +764,10 @@ static u32 SlippiHandlerThread(void *arg)
 						f_close(&currentFile);
 						hasFile = false;
 					}
+					if (hasSpoolFile) {
+						f_close(&spoolFile);
+						hasSpoolFile = false;
+					}
 					if (storage_enabled && (!use_usb || mounted))
 						SlippiLagWriteCsvSecondary();
 					if (ftp_enabled)
@@ -776,6 +796,16 @@ static u32 SlippiHandlerThread(void *arg)
 				saveFtpQueueRecord(backlogQueuePath, &backlogRecord);
 				backlogActive = false;
 			}
+			if (hasFile)
+			{
+				f_close(&currentFile);
+				hasFile = false;
+			}
+			if (hasSpoolFile)
+			{
+				f_close(&spoolFile);
+				hasSpoolFile = false;
+			}
 			slippi_ftp_reset_diagnostics();
 			gameStartTime = GetCurrentTime();
 			char *fileName = generateFileName(true);
@@ -784,9 +814,9 @@ static u32 SlippiHandlerThread(void *arg)
 #else
 			dual_spool_this_game = storage_enabled && ftp_enabled && usb_ready;
 #endif
-			if (dual_spool_this_game)
-				generateSlpzFileName(fileName, spoolFileName, sizeof(spoolFileName));
+			spoolFileName[0] = '\0';
 			hasFile = false;
+			hasSpoolFile = false;
 			writtenByteCount = 0;
 			ftp_streaming_this_game = false;
 			spoolSentOffset = 0;
@@ -804,12 +834,10 @@ static u32 SlippiHandlerThread(void *arg)
 
 				dbgprintf("Creating File...\r\n");
 				// Maybe can remove FA_READ since network thread doesn't share &currentFile
-				const char *localFileName = dual_spool_this_game ? spoolFileName : fileName;
-				FRESULT fileOpenResult = f_open_secondary_drive(&currentFile, localFileName, FA_CREATE_ALWAYS | FA_WRITE | FA_READ);
+				FRESULT fileOpenResult = f_open_secondary_drive(&currentFile, fileName, FA_CREATE_ALWAYS | FA_WRITE | FA_READ);
 				if (fileOpenResult != FR_OK)
 				{
-					dbgprintf("Slippi: failed to open file: %s, errno: %d\r\n", localFileName, fileOpenResult);
-					dual_spool_this_game = false;
+					dbgprintf("Slippi: failed to open file: %s, errno: %d\r\n", fileName, fileOpenResult);
 				}
 				else
 				{
@@ -817,22 +845,47 @@ static u32 SlippiHandlerThread(void *arg)
 						flashLED();
 
 					hasFile = true;
-					if (dual_spool_this_game)
+					writeHeader(&currentFile);
+				}
+
+				if (dual_spool_this_game)
+				{
+					generateSlpzFileName(fileName, spoolFileName, sizeof(spoolFileName));
+					if (spoolFileName[0] == '\0')
 					{
-						spoolHealthy = true;
-						slpz_reset();
-						u8 header[] = {'{', 'U', 3, 'r', 'a', 'w', '[', '$', 'U', '#', 'l', 0, 0, 0, 0};
-						if (writeSlpzToFile(header, sizeof(header)) < 0)
-						{
-							dbgprintf("SlippiFileWriter: Failed to spool compressed replay header\r\n");
-							spoolHealthy = false;
-						}
+						dbgprintf("Slippi: failed to build spool path for: %s\r\n", fileName);
+						dual_spool_this_game = false;
+						hasSpoolFile = false;
+						spoolHealthy = false;
 					}
 					else
 					{
-						writeHeader(&currentFile);
+						f_mkdir_secondary_drive(SLIPPI_SLPZ_DIR);
+						FRESULT spoolOpenResult = f_open_secondary_drive(&spoolFile, spoolFileName, FA_CREATE_ALWAYS | FA_WRITE | FA_READ);
+						if (spoolOpenResult != FR_OK)
+						{
+							dbgprintf("Slippi: failed to open spool file: %s, errno: %d\r\n", spoolFileName, spoolOpenResult);
+							dual_spool_this_game = false;
+							hasSpoolFile = false;
+							spoolHealthy = false;
+						}
+						else
+						{
+							if (replaysLED)
+								flashLED();
+							hasSpoolFile = true;
+							spoolHealthy = true;
+							slpz_reset();
+							u8 header[] = {'{', 'U', 3, 'r', 'a', 'w', '[', '$', 'U', '#', 'l', 0, 0, 0, 0};
+							if (writeSlpzToSpool(header, sizeof(header), true) < 0)
+							{
+								dbgprintf("SlippiFileWriter: Failed to spool compressed replay header\r\n");
+								spoolHealthy = false;
+							}
+						}
 					}
 				}
+				lastUsbSyncTimer = read32(HW_TIMER);
 			}
 
 			// FTP streaming is always attempted if enabled, regardless of USB
@@ -875,7 +928,7 @@ static u32 SlippiHandlerThread(void *arg)
 				strncpy(ftp_remote_path, remote_path, sizeof(ftp_remote_path) - 1);
 				ftp_remote_path[sizeof(ftp_remote_path) - 1] = '\0';
 
-				if (dual_spool_this_game && hasFile &&
+				if (dual_spool_this_game && hasSpoolFile && spoolHealthy &&
 					buildFtpQueuePath(spoolFileName, ftpQueuePath, sizeof(ftpQueuePath)) == 0)
 				{
 					memset(&currentQueueRecord, 0, sizeof(currentQueueRecord));
@@ -997,7 +1050,7 @@ static u32 SlippiHandlerThread(void *arg)
 		UINT wrote = reader.lastReadResult.bytesRead;
 		if (storage_enabled && (!use_usb || mounted))
 		{
-			if (!hasFile && !ftp_streaming_this_game)
+			if (!hasFile && !hasSpoolFile && !ftp_streaming_this_game)
 			{
 				// we can reach this state if the user inserts a usb device during a game.
 				// skip over and don't write anything until we see the start of a new game
@@ -1007,9 +1060,43 @@ static u32 SlippiHandlerThread(void *arg)
 				continue;
 			}
 
-			if (hasFile && dual_spool_this_game && spoolHealthy)
+			bool doPeriodicSync = TicksToMs(read32(HW_TIMER) - lastUsbSyncTimer) >= USB_SYNC_INTERVAL_MS;
+
+			if (hasFile)
 			{
-				if (writeSlpzToFile(readBuf, wrote) < 0)
+				UINT slpWrote = 0;
+				SlippiLagUsbBegin();
+				FRESULT writeResult = f_write(&currentFile, readBuf, wrote, &slpWrote);
+				if (replaysLED && writeResult == FR_OK && slpWrote > 0)
+					flashLED();
+				if (writeResult != FR_OK || slpWrote != wrote)
+				{
+					SlippiLagUsbEnd();
+					if (!dual_spool_this_game && !ftp_streaming_this_game)
+					{
+						wrote = slpWrote;
+						if (wrote == 0)
+							continue;
+					}
+					else
+					{
+						dbgprintf("SlippiFileWriter: Failed to write uncompressed replay (%d, %u/%u)\r\n",
+							writeResult, slpWrote, wrote);
+						f_close(&currentFile);
+						hasFile = false;
+					}
+				}
+				else
+				{
+					if (doPeriodicSync)
+						f_sync(&currentFile);
+					SlippiLagUsbEnd();
+				}
+			}
+
+			if (hasSpoolFile && dual_spool_this_game && spoolHealthy)
+			{
+				if (writeSlpzToSpool(readBuf, wrote, doPeriodicSync) < 0)
 				{
 					dbgprintf("SlippiFileWriter: Failed to write compressed replay spool\r\n");
 					spoolHealthy = false;
@@ -1018,15 +1105,9 @@ static u32 SlippiHandlerThread(void *arg)
 					ftp_streaming_this_game = false;
 				}
 			}
-			else if (hasFile && !dual_spool_this_game)
-			{
-				SlippiLagUsbBegin();
-				FRESULT writeResult = f_write(&currentFile, readBuf, wrote, &wrote);
-				if (replaysLED && writeResult == FR_OK && wrote > 0)
-					flashLED();
-				f_sync(&currentFile);
-				SlippiLagUsbEnd();
-			}
+
+			if (doPeriodicSync && (hasFile || (dual_spool_this_game && hasSpoolFile && spoolHealthy)))
+				lastUsbSyncTimer = read32(HW_TIMER);
 
 			if (wrote == 0)
 				continue;
@@ -1044,7 +1125,7 @@ static u32 SlippiHandlerThread(void *arg)
 			}
 		}
 
-		if (dual_spool_this_game && hasFile && spoolHealthy && ftp_enabled && wrote > 0)
+		if (dual_spool_this_game && hasSpoolFile && spoolHealthy && ftp_enabled && wrote > 0)
 		{
 			u64 pending = SlippiRestoreReadPos() - (memReadPos + wrote);
 			if (pending < SLIPMEM_SIZE / 2)
@@ -1068,7 +1149,7 @@ static u32 SlippiHandlerThread(void *arg)
 				}
 
 				if (ftp_streaming_this_game &&
-					sendSlpzFileAvailable(&currentFile, &spoolSentOffset,
+					sendSlpzFileAvailable(&spoolFile, &spoolSentOffset,
 						FTP_SPOOL_SEND_LIMIT) < 0)
 				{
 					slippi_ftp_cancel_stream_upload();
@@ -1089,30 +1170,31 @@ static u32 SlippiHandlerThread(void *arg)
 		writtenByteCount += wrote;
 
 		u64 remaining_backlog = SlippiRestoreReadPos() - memReadPos;
-		if (ftp_streaming_this_game && !hasFile && remaining_backlog >= READ_BUF_SIZE)
+		if (ftp_streaming_this_game && !hasFile && !hasSpoolFile && remaining_backlog >= READ_BUF_SIZE)
 			cycle_delay_ms = FTP_CATCHUP_CYCLE_TIME_MS;
-		else if (hasFile && remaining_backlog >= 65536)
+		else if ((hasFile || hasSpoolFile) && remaining_backlog >= 65536)
 			cycle_delay_ms = 10;
 
 		if (reader.lastReadResult.isGameEnd) 
 		{
 			bool diagnostics_uploaded = false;
+			bool slpFinalized = false;
 			diagnostic->game_end_seen = 1;
-			diagnostic->local_available = hasFile;
+			diagnostic->local_available = hasFile || hasSpoolFile;
 			dbgprintf("SlippiHandlerThread: Game end detected!\r\n");
 			if (writtenByteCount > 0) {
 				dbgprintf("SlippiHandlerThread: Completing file with %d bytes written\r\n", writtenByteCount);
 				
-				// Complete the file footer using the same builder as completeFile
-				// (USB/local write) so the streamed upload includes controller metadata.
+				// Build the footer once so the local .slp and compressed .slpz spool
+				// emit byte-identical metadata blocks.
 				static u8 footer[FOOTER_BUFFER_LENGTH];
 				u32 writePos = buildSlpFooter(&footer[0], &reader);
 
-				if (dual_spool_this_game && hasFile && spoolHealthy)
+				if (dual_spool_this_game && hasSpoolFile && spoolHealthy)
 				{
-					if (writeSlpzToFile(footer, writePos) < 0 ||
+					if (writeSlpzToSpool(footer, writePos, false) < 0 ||
 						slpz_finish(spoolFileSink) < 0 ||
-						f_sync(&currentFile) != FR_OK)
+						f_sync(&spoolFile) != FR_OK)
 					{
 						dbgprintf("SlippiFileWriter: Failed to finalize compressed replay spool\r\n");
 						spoolHealthy = false;
@@ -1129,12 +1211,12 @@ static u32 SlippiHandlerThread(void *arg)
 						}
 					}
 				}
-				if (dual_spool_this_game && hasFile && !spoolHealthy && ftp_streaming_this_game)
+				if (dual_spool_this_game && hasSpoolFile && !spoolHealthy && ftp_streaming_this_game)
 				{
 					slippi_ftp_cancel_stream_upload();
 					ftp_streaming_this_game = false;
 				}
-				if (dual_spool_this_game && hasFile && !spoolHealthy && currentQueueAvailable)
+				if (dual_spool_this_game && hasSpoolFile && !spoolHealthy && currentQueueAvailable)
 				{
 					removeFtpQueueRecord(ftpQueuePath);
 					currentQueueAvailable = false;
@@ -1145,7 +1227,7 @@ static u32 SlippiHandlerThread(void *arg)
 					int footer_result = SLIPPI_FTP_SUCCESS;
 					if (dual_spool_this_game)
 					{
-						if (!spoolFinalized || sendSlpzFileAvailable(&currentFile, &spoolSentOffset,
+						if (!spoolFinalized || sendSlpzFileAvailable(&spoolFile, &spoolSentOffset,
 							0xFFFFFFFFu) < 0)
 							footer_result = SLIPPI_FTP_UPLOAD_FAIL;
 					}
@@ -1173,58 +1255,81 @@ static u32 SlippiHandlerThread(void *arg)
 					}
 					diagnostic->finish_result = stream_result;
 				}
+				if (hasSpoolFile && storage_enabled && (!use_usb || mounted))
+				{
+					f_sync(&spoolFile);
+					FRESULT spoolCloseResult = f_close(&spoolFile);
+					hasSpoolFile = false;
+					dbgprintf("SlippiHandlerThread: Spool file close result: %d\r\n", spoolCloseResult);
+				}
 				if (hasFile && storage_enabled && (!use_usb || mounted))
 				{
-					if (!dual_spool_this_game)
-						completeFile(&currentFile, &reader, writtenByteCount);
-					
-					// Ensure file is fully synced before closing
-					f_sync(&currentFile);
+					completeFileWithFooter(&currentFile, footer, writePos, writtenByteCount);
 					dbgprintf("SlippiHandlerThread: File synced, about to close\r\n");
 					
 					FRESULT closeResult = f_close(&currentFile);
 					hasFile = false;
+					slpFinalized = true;
 					dbgprintf("SlippiHandlerThread: File close result: %d\r\n", closeResult);
-					
-					// Since we're already uploading via streaming, we don't need the post-completion upload
-					// Just verify file accessibility for potential future use
-					dbgprintf("SlippiHandlerThread: Starting file verification process\r\n");
+				}
+				if (storage_enabled && (!use_usb || mounted))
+				{
 					char *fileName = generateFileName(false);
-					const char *completedFileName = dual_spool_this_game ? spoolFileName : fileName;
-					dbgprintf("SlippiHandlerThread: Verifying file: %s\r\n", completedFileName);
 					static FIL testFile;
-					FRESULT testResult = f_open_secondary_drive(&testFile, completedFileName, FA_READ);
-					if (testResult == FR_OK) {
-						f_close(&testFile);
-						dbgprintf("SlippiHandlerThread: File verification successful\r\n");
-					} else {
-						dbgprintf("SlippiHandlerThread: File verification failed (%d)\r\n", testResult);
+					if (slpFinalized)
+					{
+						dbgprintf("SlippiHandlerThread: Verifying file: %s\r\n", fileName);
+						FRESULT testResult = f_open_secondary_drive(&testFile, fileName, FA_READ);
+						if (testResult == FR_OK) {
+							f_close(&testFile);
+							dbgprintf("SlippiHandlerThread: File verification successful\r\n");
+						} else {
+							dbgprintf("SlippiHandlerThread: File verification failed (%d)\r\n", testResult);
+						}
+					}
+					if (spoolFinalized)
+					{
+						dbgprintf("SlippiHandlerThread: Verifying spool file: %s\r\n", spoolFileName);
+						FRESULT testResult = f_open_secondary_drive(&testFile, spoolFileName, FA_READ);
+						if (testResult == FR_OK) {
+							f_close(&testFile);
+							dbgprintf("SlippiHandlerThread: Spool file verification successful\r\n");
+						} else {
+							dbgprintf("SlippiHandlerThread: Spool file verification failed (%d)\r\n", testResult);
+						}
 					}
 
-					if (storage_enabled && (!use_usb || mounted))
-						SlippiLagWriteCsvSecondary();
+					SlippiLagWriteCsvSecondary();
 
 					if (ftp_enabled && ftp_remote_path[0] != '\0') {
 						slippi_ftp_upload_diagnostics(ftp_remote_path);
 						diagnostics_uploaded = true;
 					}
 
-					if (ftp_enabled && !ftp_streaming_this_game && ftp_remote_path[0] != '\0' &&
-						(!dual_spool_this_game || spoolFinalized)) {
-						int upload_result = slippi_ftp_upload_replay_file(completedFileName, ftp_remote_path);
-						diagnostic->fallback_result = upload_result;
-						if (upload_result == SLIPPI_FTP_SUCCESS) {
-							dbgprintf("SlippiHandlerThread: Finalized replay uploaded via FTP (%s)\r\n", ftp_remote_path);
-							if (currentQueueAvailable)
-								removeFtpQueueRecord(ftpQueuePath);
-						} else {
-							dbgprintf("SlippiHandlerThread: Finalized FTP upload failed (%d) for %s\r\n", upload_result, ftp_remote_path);
+					if (ftp_enabled && !ftp_streaming_this_game && ftp_remote_path[0] != '\0') {
+						const char *uploadPath = NULL;
+						if (dual_spool_this_game && spoolFinalized)
+							uploadPath = spoolFileName;
+						else if (!dual_spool_this_game && slpFinalized)
+							uploadPath = fileName;
+						if (uploadPath) {
+							int upload_result = slippi_ftp_upload_replay_file(uploadPath, ftp_remote_path);
+							diagnostic->fallback_result = upload_result;
+							if (upload_result == SLIPPI_FTP_SUCCESS) {
+								dbgprintf("SlippiHandlerThread: Finalized replay uploaded via FTP (%s)\r\n", ftp_remote_path);
+								if (dual_spool_this_game && currentQueueAvailable)
+									removeFtpQueueRecord(ftpQueuePath);
+							} else {
+								dbgprintf("SlippiHandlerThread: Finalized FTP upload failed (%d) for %s\r\n", upload_result, ftp_remote_path);
+							}
 						}
 					}
 				}
 				if (ftp_enabled && !diagnostics_uploaded && ftp_remote_path[0] != '\0')
 					slippi_ftp_upload_diagnostics(ftp_remote_path);
 				writtenByteCount = 0;
+				hasFile = false;
+				hasSpoolFile = false;
 				ftp_streaming_this_game = false;
 				dual_spool_this_game = false;
 				spoolFinalized = false;
