@@ -1313,20 +1313,26 @@ static u32 SlippiHandlerThread(void *arg)
 					}
 
 					if (ftp_enabled && !ftp_streaming_this_game && ftp_remote_path[0] != '\0') {
-						const char *uploadPath = NULL;
-						if (dual_spool_this_game && spoolFinalized)
-							uploadPath = spoolFileName;
-						else if (!dual_spool_this_game && slpFinalized)
-							uploadPath = fileName;
-						if (uploadPath) {
-							int upload_result = slippi_ftp_upload_replay_file(uploadPath, ftp_remote_path);
-							diagnostic->fallback_result = upload_result;
-							if (upload_result == SLIPPI_FTP_SUCCESS) {
-								dbgprintf("SlippiHandlerThread: Finalized replay uploaded via FTP (%s)\r\n", ftp_remote_path);
-								if (dual_spool_this_game && currentQueueAvailable)
-									removeFtpQueueRecord(ftpQueuePath);
-							} else {
-								dbgprintf("SlippiHandlerThread: Finalized FTP upload failed (%d) for %s\r\n", upload_result, ftp_remote_path);
+						if (dual_spool_this_game && spoolFinalized && currentQueueAvailable) {
+							// Leave the completed .ftpq marker for the inGame-preemptible
+							// idle drainer so a slow upload cannot block the next match.
+							backlogRetryTimer = 0;
+							cycle_delay_ms = 10;
+							dbgprintf("SlippiHandlerThread: Deferring completed spool upload to backlog drainer (%s)\r\n", ftp_remote_path);
+						} else {
+							const char *uploadPath = NULL;
+							if (dual_spool_this_game && spoolFinalized)
+								uploadPath = spoolFileName;
+							else if (!dual_spool_this_game && slpFinalized)
+								uploadPath = fileName;
+							if (uploadPath) {
+								int upload_result = slippi_ftp_upload_replay_file(uploadPath, ftp_remote_path);
+								diagnostic->fallback_result = upload_result;
+								if (upload_result == SLIPPI_FTP_SUCCESS) {
+									dbgprintf("SlippiHandlerThread: Finalized replay uploaded via FTP (%s)\r\n", ftp_remote_path);
+								} else {
+									dbgprintf("SlippiHandlerThread: Finalized FTP upload failed (%d) for %s\r\n", upload_result, ftp_remote_path);
+								}
 							}
 						}
 					}

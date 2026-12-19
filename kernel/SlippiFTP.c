@@ -355,6 +355,11 @@ static int send_from_file(int data_socket, const char* filepath, u32 start_offse
 	int progress_report_interval = 10; // Report every 10 chunks (10KB)
 	
 	while (f_read(&file, buffer, sizeof(buffer), &bytes_read) == FR_OK && bytes_read > 0) {
+		if (gameState.inGame) {
+			dbgprintf("FTP: New game started during file upload, aborting\r\n");
+			send_result = -1;
+			break;
+		}
 		send_result = transfer_exact(data_socket, buffer, bytes_read, 1);
 		if (send_result < 0) {
 			dbgprintf("FTP: Failed to send file data at byte %d\r\n", total_sent);
