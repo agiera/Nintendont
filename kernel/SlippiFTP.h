@@ -52,6 +52,8 @@ int slippi_ftp_finish_stream_upload(void);
 void slippi_ftp_cancel_stream_upload(void);
 int slippi_ftp_is_stream_active(void);
 u32 slippi_ftp_get_resume_offset(void);
+void slippi_ftp_set_spooled_deadline(u32 budget_ms, u64 mem_read_pos, bool abort_on_game_start);
+void slippi_ftp_clear_spooled_deadline(void);
 
 // Upload a finalized replay file in one shot (preserves patched raw_len header).
 int slippi_ftp_upload_replay_file(const char* local_path, const char* remote_path);

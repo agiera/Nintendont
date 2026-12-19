@@ -25,6 +25,9 @@ extern char *strrchr(const char *s, int c);
 #define THREAD_ERROR_TIME_MS 2000
 #define LED_FLASH_TIME_MS 1000
 #define FTP_SPOOL_SEND_LIMIT 10000
+#define FTP_INGAME_START_BUDGET_MS 5000
+#define FTP_INGAME_SEND_YIELD_MS   1500
+#define FTP_INGAME_SEND_ABORT_MS   3000
 #define SLIPPI_SLPZ_DIR "/slpz"
 #define USB_SYNC_INTERVAL_MS 2000
 
@@ -236,7 +239,7 @@ static int copyString(char *destination, u32 capacity, const char *source)
 	return 0;
 }
 
-static int sendSlpzFileAvailable(FIL *file, u32 *sentOffset, u32 byteLimit)
+static int sendSlpzFileAvailable(FIL *file, u32 *sentOffset, u32 byteLimit, u32 yieldBudgetMs, bool abortOnGameStart)
 {
 	static u8 buffer[1024];
 	FSIZE_t restorePos = f_tell(file);
@@ -244,6 +247,7 @@ static int sendSlpzFileAvailable(FIL *file, u32 *sentOffset, u32 byteLimit)
 	UINT readBytes = 0;
 	int sendFailed = 0;
 	u32 bytesSent = 0;
+	u32 passStart = read32(HW_TIMER);
 
 	if (*sentOffset > fileSize)
 		return -1;
@@ -252,6 +256,16 @@ static int sendSlpzFileAvailable(FIL *file, u32 *sentOffset, u32 byteLimit)
 
 	while (*sentOffset < fileSize && bytesSent < byteLimit)
 	{
+		if (abortOnGameStart && gameState.inGame)
+		{
+			sendFailed = 1;
+			break;
+		}
+		if (yieldBudgetMs > 0 && bytesSent > 0 &&
+		    TicksToMs(read32(HW_TIMER) - passStart) >= yieldBudgetMs)
+		{
+			break;
+		}
 		u32 remaining = fileSize - *sentOffset;
 		u32 allowance = byteLimit - bytesSent;
 		UINT request = remaining > sizeof(buffer) ? sizeof(buffer) : (UINT)remaining;
@@ -984,8 +998,10 @@ static u32 SlippiHandlerThread(void *arg)
 						&backlogFile, backlogRecord.local_path, FA_READ);
 					if (openResult == FR_OK)
 					{
+						slippi_ftp_set_spooled_deadline(0, 0, true);
 						int startResult = slippi_ftp_start_spooled_upload(
 							backlogRecord.local_path, backlogRecord.remote_path, false);
+						slippi_ftp_clear_spooled_deadline();
 						if (startResult == SLIPPI_FTP_SUCCESS)
 						{
 							backlogSentOffset = slippi_ftp_get_resume_offset();
@@ -1013,8 +1029,10 @@ static u32 SlippiHandlerThread(void *arg)
 
 			if (backlogActive)
 			{
+				slippi_ftp_set_spooled_deadline(0, 0, true);
 				int sendResult = sendSlpzFileAvailable(
-					&backlogFile, &backlogSentOffset, FTP_SPOOL_SEND_LIMIT);
+					&backlogFile, &backlogSentOffset, FTP_SPOOL_SEND_LIMIT, 0, true);
+				slippi_ftp_clear_spooled_deadline();
 				if (sendResult < 0)
 				{
 					slippi_ftp_cancel_stream_upload();
@@ -1137,8 +1155,10 @@ static u32 SlippiHandlerThread(void *arg)
 					(!ftpStartAttemptTimer ||
 					 TicksToMs(read32(HW_TIMER) - ftpStartAttemptTimer) >= 5000))
 				{
+					slippi_ftp_set_spooled_deadline(FTP_INGAME_START_BUDGET_MS, memReadPos + wrote, false);
 					int stream_result = slippi_ftp_start_spooled_upload(
 						spoolFileName, ftp_remote_path, spoolSentOffset == 0);
+					slippi_ftp_clear_spooled_deadline();
 					if (diagnostic->start_result == 1)
 						diagnostic->start_result = stream_result;
 					if (stream_result == SLIPPI_FTP_SUCCESS)
@@ -1151,18 +1171,23 @@ static u32 SlippiHandlerThread(void *arg)
 						ftpStartAttemptTimer = read32(HW_TIMER);
 				}
 
-				if (ftp_streaming_this_game &&
-					sendSlpzFileAvailable(&spoolFile, &spoolSentOffset,
-						FTP_SPOOL_SEND_LIMIT) < 0)
+				if (ftp_streaming_this_game)
 				{
-					slippi_ftp_cancel_stream_upload();
-					ftp_streaming_this_game = false;
-					ftpStartAttemptTimer = read32(HW_TIMER);
-					if (currentQueueAvailable)
+					slippi_ftp_set_spooled_deadline(FTP_INGAME_SEND_ABORT_MS, memReadPos + wrote, false);
+					int sendResult = sendSlpzFileAvailable(&spoolFile, &spoolSentOffset,
+						FTP_SPOOL_SEND_LIMIT, FTP_INGAME_SEND_YIELD_MS, false);
+					slippi_ftp_clear_spooled_deadline();
+					if (sendResult < 0)
 					{
-						currentQueueRecord.offset = spoolSentOffset;
-						if (saveFtpQueueRecord(ftpQueuePath, &currentQueueRecord) < 0)
-							dbgprintf("SlippiFileWriter: Failed to update FTP backlog offset\r\n");
+						slippi_ftp_cancel_stream_upload();
+						ftp_streaming_this_game = false;
+						ftpStartAttemptTimer = read32(HW_TIMER);
+						if (currentQueueAvailable)
+						{
+							currentQueueRecord.offset = spoolSentOffset;
+							if (saveFtpQueueRecord(ftpQueuePath, &currentQueueRecord) < 0)
+								dbgprintf("SlippiFileWriter: Failed to update FTP backlog offset\r\n");
+						}
 					}
 				}
 			}
@@ -1243,9 +1268,17 @@ static u32 SlippiHandlerThread(void *arg)
 					int footer_result = SLIPPI_FTP_SUCCESS;
 					if (dual_spool_this_game)
 					{
-						if (!spoolFinalized || sendSlpzFileAvailable(&spoolFile, &spoolSentOffset,
-							0xFFFFFFFFu) < 0)
+						if (!spoolFinalized)
 							footer_result = SLIPPI_FTP_UPLOAD_FAIL;
+						else
+						{
+							slippi_ftp_set_spooled_deadline(0, 0, true);
+							int drain_res = sendSlpzFileAvailable(&spoolFile, &spoolSentOffset,
+								0xFFFFFFFFu, 0, true);
+							slippi_ftp_clear_spooled_deadline();
+							if (drain_res < 0)
+								footer_result = SLIPPI_FTP_UPLOAD_FAIL;
+						}
 					}
 					else
 					{

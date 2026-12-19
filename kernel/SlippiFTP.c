@@ -64,6 +64,12 @@ static slippi_ftp_stream_t stream_upload;
 static slippi_ftp_diagnostics_t diagnostics;
 static bool diagnostic_upload = false;
 static u32 diagnostic_timer;
+static bool spooled_deadline_active = false;
+static u32 spooled_deadline_start = 0;
+static u32 spooled_deadline_budget_ms = 0;
+static u64 spooled_deadline_mem_pos = 0;
+static bool spooled_deadline_check_mem = false;
+static bool spooled_deadline_abort_on_game = false;
 static vu32 ftp_busy = 0;
 
 static void ftp_check_link_on_error(s32 err) {
@@ -80,6 +86,33 @@ static u32 elapsed_ms(u32 start) {
 static bool diagnostic_expired(void) {
 	// Login + PASV + STOR is ~8 round trips; venue Wi-Fi RTT reaches 250-400 ms.
 	return diagnostic_upload && (elapsed_ms(diagnostic_timer) >= 5000 || gameState.inGame);
+}
+
+void slippi_ftp_set_spooled_deadline(u32 budget_ms, u64 mem_read_pos, bool abort_on_game_start) {
+	spooled_deadline_start = read32(HW_TIMER);
+	spooled_deadline_budget_ms = budget_ms;
+	spooled_deadline_mem_pos = mem_read_pos;
+	spooled_deadline_check_mem = !abort_on_game_start;
+	spooled_deadline_abort_on_game = abort_on_game_start;
+	spooled_deadline_active = true;
+}
+
+void slippi_ftp_clear_spooled_deadline(void) {
+	spooled_deadline_active = false;
+}
+
+static bool spooled_pass_expired(void) {
+	if (!spooled_deadline_active)
+		return false;
+	if (spooled_deadline_abort_on_game && gameState.inGame)
+		return true;
+	if (spooled_deadline_budget_ms > 0 &&
+	    elapsed_ms(spooled_deadline_start) >= spooled_deadline_budget_ms)
+		return true;
+	if (spooled_deadline_check_mem &&
+	    (SlippiRestoreReadPos() - spooled_deadline_mem_pos) >= (SLIPMEM_SIZE / 2))
+		return true;
+	return false;
 }
 
 static u32 mss_check_timer;
@@ -130,7 +163,7 @@ static s32 ftp_connect_socket(s32 descriptor, struct sockaddr* address) {
 	u32 start = read32(HW_TIMER);
 	s32 last_err = -1;
 	while (elapsed_ms(start) < FTP_CONNECT_TIMEOUT_MS) {
-		if (diagnostic_expired())
+		if (diagnostic_expired() || spooled_pass_expired())
 			break;
 		s32 result = connect(top_fd, descriptor, address);
 		if (result == 0 || result == -30) // -30 is IOS EISCONN: connect already completed.
@@ -156,6 +189,8 @@ static void ftp_finish_nonblocking_socket(s32 data_socket, u32 timeout_ms, bool 
 	if (IOS_Ioctl(top_fd, IOCTL_SO_SHUTDOWN, params, 8, NULL, 0) < 0)
 		return;
 	while (elapsed_ms(start) < timeout_ms) {
+		if (spooled_pass_expired())
+			return;
 		if (diagnostic_upload ? diagnostic_expired() : (abort_on_game_start && gameState.inGame))
 			return;
 		s32 result = recvfrom(top_fd, data_socket, scratch, 32, 0);
@@ -960,8 +995,8 @@ static int slippi_ftp_read_response(slippi_ftp_client_t* client) {
 	dbgprintf("FTP: Starting to read response...\r\n");
 	
 	while (total_read < sizeof(client->response_buffer) - 1 && lines_read < 20) { // Allow more lines
-		if (diagnostic_expired() || elapsed_ms(start_timer) >= FTP_RESPONSE_TIMEOUT_MS) {
-			if (!diagnostic_expired())
+		if (diagnostic_expired() || spooled_pass_expired() || elapsed_ms(start_timer) >= FTP_RESPONSE_TIMEOUT_MS) {
+			if (!diagnostic_expired() && !spooled_pass_expired())
 				ftp_check_link_on_error(-6);
 			client->connected = 0;
 			return SLIPPI_FTP_CONNECT_FAIL;
@@ -1064,7 +1099,7 @@ static int transfer_exact(int socket, char *buf, int length, int is_send) {
 		(stream_upload.spooled && socket == stream_upload.data_socket) ? 5000 : 30000;
 
 	while (remaining > 0) {
-		if (diagnostic_expired())
+		if (diagnostic_expired() || spooled_pass_expired())
 			return -1;
 		if (is_send) {
 			bytes_transferred = sendto(top_fd, socket, buf, remaining, 0);
