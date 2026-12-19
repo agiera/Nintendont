@@ -219,9 +219,9 @@ static int send_from_buffer(int data_socket, const u8* buf, u32 len);
 static int slippi_ftp_upload_stream_metadata_sidecar(slippi_ftp_client_t* client, const char* remote_replay_path);
 static int build_stream_metadata_json(char* out, u16 outCap);
 static void slippi_ftp_cancel_stream_upload_impl(void);
-static int slippi_ftp_start_stream_upload_impl(const char* local_path, const char* remote_path, int resume_spool, bool send_metadata);
+static int slippi_ftp_start_stream_upload_impl(const char* local_path, const char* remote_path, int resume_spool, bool send_metadata, u32 max_resume_offset);
 static int slippi_ftp_stream_encoded_data_impl(const void* data, u32 size);
-static int ftp_query_and_seek_resume(slippi_ftp_client_t* client, const char* transfer_path, u32* out_offset);
+static int ftp_query_and_seek_resume(slippi_ftp_client_t* client, const char* transfer_path, u32* out_offset, u32 max_resume_offset);
 
 static int stream_sink(const u8* data, u32 len) {
 	SlippiLagSendBegin();
@@ -578,7 +578,7 @@ static s32 ftp_open_data_socket(u32 data_ip, u16 data_port)
 	return res;
 }
 
-static int ftp_query_and_seek_resume(slippi_ftp_client_t* client, const char* transfer_path, u32* out_offset)
+static int ftp_query_and_seek_resume(slippi_ftp_client_t* client, const char* transfer_path, u32* out_offset, u32 max_resume_offset)
 {
 	static char size_cmd[320];
 	char rest_cmd[32];
@@ -606,6 +606,10 @@ static int ftp_query_and_seek_resume(slippi_ftp_client_t* client, const char* tr
 			if (offset > (0xFFFFFFFFu - digit) / 10)
 				return SLIPPI_FTP_UPLOAD_FAIL;
 			offset = offset * 10 + digit;
+		}
+		if (offset > 0 && max_resume_offset != 0xFFFFFFFFu && offset > max_resume_offset) {
+			dbgprintf("FTP: Server SIZE (%u) > local size (%u), restarting from 0\r\n", offset, max_resume_offset);
+			offset = 0;
 		}
 	} else if (response_code != 550) {
 		return response_code == SLIPPI_FTP_CONNECT_FAIL
@@ -808,7 +812,7 @@ static int slippi_ftp_upload_file(slippi_ftp_client_t* client, const char* local
 	}
 
 	if (resume_compressed_file) {
-		int resume_status = ftp_query_and_seek_resume(client, transfer_path, &resume_offset);
+		int resume_status = ftp_query_and_seek_resume(client, transfer_path, &resume_offset, 0xFFFFFFFFu);
 		if (resume_status != SLIPPI_FTP_SUCCESS)
 			return resume_status;
 	}
@@ -1224,7 +1228,7 @@ static void slippi_ftp_disconnect(slippi_ftp_client_t* client) {
 // Streaming upload functions
 
 // Start a streaming upload
-static int slippi_ftp_start_stream_upload_impl(const char* local_path, const char* remote_path, int resume_spool, bool send_metadata) {
+static int slippi_ftp_start_stream_upload_impl(const char* local_path, const char* remote_path, int resume_spool, bool send_metadata, u32 max_resume_offset) {
 	extern s32 top_fd;
 	static char transfer_path[288];
 	u32 resume_offset = 0;
@@ -1323,7 +1327,7 @@ static int slippi_ftp_start_stream_upload_impl(const char* local_path, const cha
 	}
 
 	if (resume_spool) {
-		int resume_status = ftp_query_and_seek_resume(&stream_client, transfer_path, &resume_offset);
+		int resume_status = ftp_query_and_seek_resume(&stream_client, transfer_path, &resume_offset, max_resume_offset);
 		if (resume_status != SLIPPI_FTP_SUCCESS) {
 			slippi_ftp_disconnect(&stream_client);
 			return resume_status;
@@ -1745,19 +1749,19 @@ int slippi_ftp_start_stream_upload(const char* local_path, const char* remote_pa
 		ftp_busy = 0;
 		return SLIPPI_FTP_CONNECT_FAIL;
 	}
-	res = slippi_ftp_start_stream_upload_impl(local_path, remote_path, 0, true);
+	res = slippi_ftp_start_stream_upload_impl(local_path, remote_path, 0, true, 0xFFFFFFFFu);
 	ftp_busy = 0;
 	return res;
 }
 
-int slippi_ftp_start_spooled_upload(const char* local_path, const char* remote_path, bool send_metadata) {
+int slippi_ftp_start_spooled_upload(const char* local_path, const char* remote_path, bool send_metadata, u32 max_resume_offset) {
 	int res;
 	ftp_busy = 1;
 	if (!NetIsReady()) {
 		ftp_busy = 0;
 		return SLIPPI_FTP_CONNECT_FAIL;
 	}
-	res = slippi_ftp_start_stream_upload_impl(local_path, remote_path, 1, send_metadata);
+	res = slippi_ftp_start_stream_upload_impl(local_path, remote_path, 1, send_metadata, max_resume_offset);
 	ftp_busy = 0;
 	return res;
 }

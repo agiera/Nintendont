@@ -45,7 +45,7 @@ bool slippi_ftp_is_busy(void);
 
 // Streaming upload functions
 int slippi_ftp_start_stream_upload(const char* local_path, const char* remote_path);
-int slippi_ftp_start_spooled_upload(const char* local_path, const char* remote_path, bool send_metadata);
+int slippi_ftp_start_spooled_upload(const char* local_path, const char* remote_path, bool send_metadata, u32 max_resume_offset);
 int slippi_ftp_stream_data(const void* data, u32 size);
 int slippi_ftp_stream_encoded_data(const void* data, u32 size);
 int slippi_ftp_finish_stream_upload(void);
