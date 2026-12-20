@@ -4,6 +4,7 @@
 
 #include "SlippiMemory.h"
 #include "SlippiFTP.h"
+#include "SlippiFileWriter.h"
 #include "common.h"
 #include "debug.h"
 #include "ff_utf8.h"
@@ -534,7 +535,7 @@ static int write_csv_to_drive(bool secondary)
 	/* Match on the framer's state, not gameState.inGame (see
 	 * SlippiLagNeedsMainDriveWrite): the per-write flag can get stuck
 	 * true on unaligned DMA writes and would block the CSV forever. */
-	if (lag.in_match || lag.record_count == 0)
+	if (lag.in_match || lag.record_count == 0 || lag.flushing)
 		return -1;
 
 	lag.flushing = 1;
@@ -614,6 +615,20 @@ static int write_csv_to_drive(bool secondary)
 
 	if (!err)
 	{
+		const SlippiWriterDiag *w = SlippiFileWriterGetDiag();
+		pos += (u32)_sprintf(outbuf + pos,
+			"# writer_stage=%u,writer_loops=%u,writer_tid=%u,storage_en=%u,"
+			"use_usb=%u,usb_ins=%u,usb_mnt=%u,usb_fs=%u,"
+			"fail_mnt=%u,mnt_err=%u,open_err=%u\r\n",
+			w->stage, w->loops, w->thread_id, w->storage_en,
+			w->use_usb, w->usb_inserted, w->usb_mounted, w->usb_fs_type,
+			w->failed_mount, w->last_mount_err, w->last_open_err);
+		if (flush_csv_buf(fp, outbuf, &pos) < 0)
+			err = -1;
+	}
+
+	if (!err)
+	{
 		pos += (u32)_sprintf(outbuf + pos, "frame,dt_us,max_loop_us,comp_us,send_us,flags\r\n");
 		if (sizeof(outbuf) - pos < 96 && flush_csv_buf(fp, outbuf, &pos) < 0)
 			err = -1;
@@ -674,7 +689,7 @@ bool SlippiLagNeedsMainDriveWrite(void)
 	/* Use the framer's own match state, not gameState.inGame: the latter
 	 * is toggled by a per-write buf[0] check that misses unaligned DMA
 	 * writes and can get stuck true, blocking the fallback forever. */
-	if (!lag.csv_pending_main || lag.in_match || lag.record_count == 0)
+	if (!lag.csv_pending_main || lag.in_match || lag.flushing || lag.record_count == 0)
 		return false;
 	return (read32(HW_TIMER) - lag.game_end_ticks) >= SLIPPI_LAG_MAIN_WRITE_DELAY_TICKS;
 }

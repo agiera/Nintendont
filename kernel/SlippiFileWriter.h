@@ -31,4 +31,20 @@ typedef struct {
 
 void SlippiGetControllerProbeState(int ch, SlippiControllerProbeState *out);
 
+typedef struct {
+	volatile u32 stage;          // Last SlippiHandlerThread breadcrumb stage
+	volatile u32 loops;          // Total SlippiHandlerThread loop iterations
+	volatile u32 storage_en;     // storage_enabled (NIN_CFG_SLIPPI_REPLAYS != 0)
+	volatile u32 use_usb;        // use_usb (ConfigGetUseUSB() != 1)
+	volatile u32 usb_inserted;   // Last USBStorage_IsInserted_SlippiThread() result
+	volatile u32 usb_mounted;    // mounted flag
+	volatile u32 usb_fs_type;    // devices[1] ? devices[1]->fs_type : 0
+	volatile u32 failed_mount;   // failedToMount flag
+	volatile u32 last_mount_err; // Last f_mount_char() FRESULT
+	volatile u32 last_open_err;  // Last f_open_secondary_drive() FRESULT (.slp/.slpz)
+	volatile u32 thread_id;      // Slippi_Thread ID (0 if never started)
+} SlippiWriterDiag;
+
+const SlippiWriterDiag *SlippiFileWriterGetDiag(void);
+
 #endif
