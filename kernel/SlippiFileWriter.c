@@ -694,7 +694,6 @@ static u32 SlippiHandlerThread(void *arg)
 	char backlogQueuePath[FTP_QUEUE_PATH_MAX];
 	u32 backlogSentOffset = 0;
 	bool backlogActive = false;
-	bool backlogMayExist = true;
 	ftp_remote_path[0] = '\0';
 	spoolFileName[0] = '\0';
 	ftpQueuePath[0] = '\0';
@@ -702,7 +701,6 @@ static u32 SlippiHandlerThread(void *arg)
 	driveTimer = read32(HW_TIMER);
 	driveTimerSet = false;
 
-	bool failedToMount = false;
 	bool hasFile = false;
 	bool hasSpoolFile = false;
 	bool storage_enabled = ConfigGetConfig(NIN_CFG_SLIPPI_REPLAYS) != 0;
@@ -712,7 +710,10 @@ static u32 SlippiHandlerThread(void *arg)
 #else
 	bool ftp_enabled = (slippi_settings && ConfigGetConfig(NIN_CFG_SLIPPI_FTP) && ConfigGetConfig(NIN_CFG_NETWORK));
 #endif
-	bool mounted = storage_enabled && (use_usb ? USBStorage_IsInserted_SlippiThread() : true);
+	bool usb_inserted_init = (storage_enabled && use_usb) ? USBStorage_IsInserted_SlippiThread() : false;
+	bool mounted = storage_enabled && (use_usb ? (usb_inserted_init && devices[1] != NULL && devices[1]->fs_type != 0) : true);
+	bool failedToMount = storage_enabled && use_usb && usb_inserted_init && !mounted;
+	bool backlogMayExist = mounted;
 	u32 cycle_delay_ms = THREAD_CYCLE_TIME_MS;
 
 	while (1)
@@ -765,7 +766,10 @@ static u32 SlippiHandlerThread(void *arg)
 			}
 			else if (!mounted && !failedToMount)
 			{
-				if (f_mount_char(devices[1], "usb:", 1) == FR_OK)
+				FRESULT mountRes = (devices[1] != NULL)
+					? f_mount_char(devices[1], "usb:", 1)
+					: FR_INVALID_OBJECT;
+				if (mountRes == FR_OK && devices[1]->fs_type != 0)
 				{
 					// Ignore pre-mount buffer bytes only when no live FTP stream is active.
 					if (!ftp_streaming_this_game)
@@ -782,6 +786,8 @@ static u32 SlippiHandlerThread(void *arg)
 			}
 			else
 			{
+				if (mounted && (devices[1] == NULL || devices[1]->fs_type == 0))
+					mounted = false;
 				usb_ready = mounted;
 			}
 		}
