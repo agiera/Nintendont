@@ -12,7 +12,7 @@ Every test in this plan maps directly to one or more of three non-negotiable sys
 |---|---|---|
 | **G1** | **Zero Extra Gameplay Lag on Any Wii** | Across all stages, character matchups, and Wii board revisions, frame intervals (`dt_us`) and Starlet `_main` loop latencies (`max_loop_us`) under Hybrid USB+FTP (`SLIPPI_LAG_MODE=1`) are statistically indistinguishable from stock Nintendont / FTP-off control (`SLIPPI_LAG_MODE=3`): **`0` extra `>20 ms` frames**, **`0` `_main` iterations `>5 ms`**, and identical behavior even on 4-Ice-Climbers Fountain of Dreams (the sole Broadway-bound scenario that lags on vanilla Nintendont). |
 | **G2** | **100% Local USB Replay Capture** | Every match reaching `0x39` (`GAME_END`) while a healthy USB drive with free space is inserted produces a closed, structurally valid `/Slippi/Game_<MAC>_<TIMESTAMP>.slp` with patched `raw_len > 0` at byte offset `11`, intact `0x35..0x39` event stream, and valid UBJSON `metadata` footer—regardless of Wi-Fi blackholes, trickle links, rapid `Salty Runback` restarts, or power-off `>= 1 s` after `"GAME!"`. |
-| **G3** | **100% Eventual FTP Convergence** | Given eventual network connectivity while idle on menus/CSS, **every** completed match on secondary storage is delivered to the FTP server (`count(/slpz/*.ftpq) == 0`), decodes from `.slpz` to a byte-identical copy of `/Slippi/*.slp`, creates zero duplicate server records, and never stalls behind a poisoned `.ftpq` entry. |
+| **G3** | **100% Eventual FTP Convergence** | Given eventual network connectivity while idle on menus/CSS, **every** completed match on secondary storage is delivered to the FTP server (`count(/ftpq/*.ftpq) == 0`), decodes from `.slpz` to a byte-identical copy of `/Slippi/*.slp`, creates zero duplicate server records, and never stalls behind a poisoned `.ftpq` entry. |
 
 ---
 
@@ -24,7 +24,7 @@ Before running full sign-off (Suites 2–5), the following five edge cases ident
 - [x] **P0-2 — Bounded Per-Pass In-Game FTP Budget:** Cap wall-clock time spent inside any single in-match `slippi_ftp_start_spooled_upload()` (`5,000 ms`) or `sendSlpzFileAvailable()` pass (`1,500 ms` soft yield / `3,000 ms` hard send abort, plus immediate abort when `SlippiRestoreReadPos() - memReadPos >= SLIPMEM_SIZE / 2`) so slow-loris handshakes and `536 B` `<5 s` trickle links cannot starve USB writes.
 - [x] **P0-3 — Immediate `.slp` Finalization Before Network Drain:** Execute `completeFileWithFooter(&currentFile, ...)` and `f_close(&currentFile)` **before** spool finalization and `sendSlpzFileAvailable()` / `slippi_ftp_finish_stream_upload()` at `isGameEnd`, shrinking the post-`"GAME!"` power-off / USB-yank `.slp` corruption window from `~15 s` to `<100 ms`.
 - [x] **P0-4 — Poison-Pill `.ftpq` Isolation & Idempotent Re-Upload:** Unlink `.ftpq` on `FR_NO_FILE`/`FR_NO_PATH`, reset from offset `0` (without `REST`) when `server SIZE > f_size(&backlogFile)`, track `attempts` with `(lowest attempts, newest timestamp)` selection and `30 s` backoff after `>= 3` failures in `SlippiFtpQueueRecord` so `findNewestFtpQueue()` never permanently starves older `.ftpq` files behind one failing record *(server-side idempotency on re-upload after a dropped `226` ACK remains verified in **T4.2**)*.
-- [x] **P0-5 — Mid-Match Hot-Insert Guard & Idle Directory-Scan Gating:** Do not advance `memReadPos = SlippiRestoreReadPos()` on mid-game USB mount when `ftp_streaming_this_game` is active, and gate `findNewestFtpQueue()` with an in-memory `backlogMayExist` flag so idle CSS does not scan `usb:/slpz` at `10 Hz` when empty.
+- [x] **P0-5 — Mid-Match Hot-Insert Guard & Idle Directory-Scan Gating:** Do not advance `memReadPos = SlippiRestoreReadPos()` on mid-game USB mount when `ftp_streaming_this_game` is active, and gate `findNewestFtpQueue()` with an in-memory `backlogMayExist` flag so idle CSS does not scan `usb:/ftpq` at `10 Hz` when empty.
 
 ---
 
@@ -65,7 +65,7 @@ done
 ```
 
 - `SLIPPI_LAG_MODE=0`: **Production candidate** (all `SlippiLag*` hooks compiled out).
-- `SLIPPI_LAG_MODE=1` (`LAG-CMP`): **Instrumented Hybrid USB + `.slpz` FTP** (writes `/Slippi/lag_cmp_*.csv` + `.diag.json` `lag` object).
+- `SLIPPI_LAG_MODE=1` (`LAG-CMP`): **Instrumented Hybrid USB + `.slpz` FTP** (writes `/lag/lag_cmp_*.csv` + `.diag.json` `lag` object).
 - `SLIPPI_LAG_MODE=3` (`LAG-CTL`): **Instrumented Control** (FTP & network reconnect disabled; isolates stock gameplay + local storage baseline).
 
 ---
@@ -111,7 +111,7 @@ Validates that priority `0x40` and single-thread sharing between USB and FTP can
 
 | Test ID | Scenario | Procedure | Quantitative Pass Criteria |
 |---|---|---|---|
-| **T4.1** | **20-Match Chaos & Reboot Soak** | 1. Disable Wi-Fi AP; play **10 matches** (varying 1v1, doubles, `L+R+A+Start`, full games; include CSS controller port swaps to vary SI `0xA0xx` metadata).<br/>2. **Power-cycle Wii** back into Melee CSS (still offline).<br/>3. Enable `ftp_fault_proxy.py` with random mid-`STOR` drops (`16 KB..200 KB`, alternating `RST` and silent blackhole so server `StallWatchdogDTPHandler` reaps in `~75–90 s`); play **10 more matches**.<br/>4. Switch proxy to clean pass-through and leave Wii idle on CSS. | 1. While draining on CSS, **newest matches appear on server first**.<br/>2. Within `< 5 minutes` of clean pass-through, `count(usb:/slpz/*.ftpq) == 0`.<br/>3. All **20/20** server replays pass decompression and **SHA-256 match** their corresponding local `usb:/Slippi/Game_*.slp` files (including per-match controller metadata in the UBJSON `players` footer). |
+| **T4.1** | **20-Match Chaos & Reboot Soak** | 1. Disable Wi-Fi AP; play **10 matches** (varying 1v1, doubles, `L+R+A+Start`, full games; include CSS controller port swaps to vary SI `0xA0xx` metadata).<br/>2. **Power-cycle Wii** back into Melee CSS (still offline).<br/>3. Enable `ftp_fault_proxy.py` with random mid-`STOR` drops (`16 KB..200 KB`, alternating `RST` and silent blackhole so server `StallWatchdogDTPHandler` reaps in `~75–90 s`); play **10 more matches**.<br/>4. Switch proxy to clean pass-through and leave Wii idle on CSS. | 1. While draining on CSS, **newest matches appear on server first**.<br/>2. Within `< 5 minutes` of clean pass-through, `count(usb:/ftpq/*.ftpq) == 0`.<br/>3. All **20/20** server replays pass decompression and **SHA-256 match** their corresponding local `usb:/Slippi/Game_*.slp` files (including per-match controller metadata in the UBJSON `players` footer). |
 | **T4.2** | **Lost `226` ACK Idempotency** | Use `ftp_fault_proxy.py` to forward 100% of `STOR <stem>.slpz` data + `FIN` to the server, wait for server `226`, and **RST the client control socket before forwarding `226` to the Wii**. Leave Wii on CSS for 30 s. | Client retains `.ftpq` on missed `226`, retries on next `5 s` window, server accepts idempotent retry (`226`), `.ftpq` is unlinked, and server DB contains **exactly 1** completed match row (zero duplicates, zero `5xx` loop). |
 | **T4.3** | **Poison-Pill `.ftpq` Isolation** | With Wi-Fi off, play 3 valid matches (`M1, M2, M3`). Then inject 3 newer synthetic `.ftpq` records (`M4, M5, M6` with newer timestamps):<br/>- `M6`: `.ftpq` pointing to non-existent `/slpz/Game_...M6.slpz` (`FR_NO_FILE`)<br/>- `M5`: server pre-seeded with a partial `Game_...M5.slpz` larger than local `f_size()`<br/>- `M4`: proxy configured to return permanent `553 Permission denied` only for `*M4.slpz`<br/>Restore Wi-Fi on CSS for 2 minutes. | - `M6.ftpq` is unlinked automatically.<br/>- `M5` recovers (overwrites from offset `0`) and completes.<br/>- `M4` backs off without head-of-line blocking **`M3, M2, M1`**, all three of which upload (`226`) and unlink their `.ftpq` markers within `< 60 s`. |
 | **T4.4** | **Dead CR2032 RTC Reset (`W-DeadRTC`)** | Play 3 matches offline with normal clock (`2026-...`). Pull AC power on `W-DeadRTC` so clock resets to `2000-01-01T00:00:00`, boot Melee, play 3 more matches offline (`2000-01-01T...`), then restore Wi-Fi on CSS. | Zero filename overwrites; all **6/6** `.ftpq` items drain to `0` (`2026` and `2000` timestamps alike) and ingest cleanly on the server. |
@@ -156,7 +156,7 @@ def check_slp_file(path: pathlib.Path) -> tuple[int, bytes]:
     return raw_len, hashlib.sha256(data).digest()
 
 def reconcile(usb_root: pathlib.Path, server_slp_dir: pathlib.Path) -> None:
-    ftpq_left = list((usb_root / "slpz").glob("*.ftpq"))
+    ftpq_left = list((usb_root / "ftpq").glob("*.ftpq"))
     assert not ftpq_left, f"Undrained .ftpq markers remain: {[p.name for p in ftpq_left]}"
 
     usb_slps = sorted((usb_root / "Slippi").glob("Game_*.slp"))
@@ -190,5 +190,5 @@ Once deployed to tournament setups, the hosting server should automatically eval
 | **Missing Local File** | `local_available == 0` *(on a USB-equipped station)* | USB flash drive unplugged, unmounted, failed `f_open`, or 5V port brownout on that Wii. |
 | **High `SlipMem` Watermark** | `max_backlog > 1,000,000` (`> 32%` of `3 MB`) | Early warning of severe USB `f_sync` FTL stalls or multi-second FTP pass blocking before actual data loss occurs. |
 | **Dying Wii Wi-Fi / RF Overheat** | `tcp.mss_min == 536` **and** `stalls > 50` across `>= 3` consecutive matches | Aging/overheating `BCM4318` Wi-Fi module on a hot 90nm Wii or severe 2.4 GHz venue interference; move station to USB Ethernet or swap console. |
-| **Truncated Quarantine Event** | File lands in `uploads/truncated/<station>/` without matching complete ingest within `10 min` | Station powered off mid-drain or stuck `.ftpq`; inspect station USB `/slpz/*.ftpq` at set end. |
+| **Truncated Quarantine Event** | File lands in `uploads/truncated/<station>/` without matching complete ingest within `10 min` | Station powered off mid-drain or stuck `.ftpq`; inspect station USB `/ftpq/*.ftpq` at set end. |
 | **`.diag.json` v3 Storage, IOS & RTC Health** | `storage.usb_max_write_ms > 1000`, `storage.pending_ftpq_count > 3`, `storage.slp_ok == 0`, `storage.spool_ok == 0`, `ios_ver != 58`, `rtc_epoch_suspect == 1` | Implemented in `.diag.json` v3: directly surfaces failing QLC thumb drives, write/finalization failures, growing offline queues, non-IOS58 OHCI fallback, and dead CR2032 RTC batteries in live venue dashboards. |

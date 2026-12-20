@@ -84,7 +84,7 @@ flowchart LR
 
 At each match start (`isNewGame`), `SlippiHandlerThread` in `kernel/SlippiFileWriter.c` evaluates runtime configuration and hotplug state to select the active pipeline for that match:
 
-| Mode | Condition | Local `/Slippi/*.slp` | Local `/slpz/*.slpz` + `.ftpq` | Network Upload Path | Failure Recovery |
+| Mode | Condition | Local `/Slippi/*.slp` | Local `/slpz/*.slpz` + `/ftpq/*.ftpq` | Network Upload Path | Failure Recovery |
 |---|---|---|---|---|---|
 | **Disabled** | `!NIN_CFG_SLIPPI_REPLAYS` and `!(NIN_CFG_SLIPPI_FTP && NIN_CFG_NETWORK)` | None | None | None (`SlippiHandlerThread` is not spawned) | N/A |
 | **Storage-Only** | `storage_enabled && usb_ready && !ftp_enabled` | Written & finalized | None | None | Periodic `2 s` `f_sync`; skips partial game on mid-game USB hot-insert |
@@ -139,6 +139,6 @@ Nintendont separates the **game ISO drive** (*main drive*) from the **replay sto
 
 ## Design Documents in `./docs/ftp/`
 
-- **[Dual-Spool Pipeline, State Machine & Backlog Drain](./dual-spool-and-backlog.md)** — On-disk layout (`/Slippi/*.slp`, `/slpz/*.slpz`, `/slpz/*.ftpq`), per-cycle execution order, `1.5 MB` `SlipMem` backpressure shedding, match-end finalization, newest-first idle drain, and USB hotplug / fault transitions.
+- **[Dual-Spool Pipeline, State Machine & Backlog Drain](./dual-spool-and-backlog.md)** — On-disk layout (`/Slippi/*.slp`, `/slpz/*.slpz`, `/ftpq/*.ftpq`, `/lag/lag_*.csv`), per-cycle execution order, `1.5 MB` `SlipMem` backpressure shedding, match-end finalization, newest-first idle drain, and USB hotplug / fault transitions.
 - **[FTP Wire Protocol, `.slpz` Format & Server Contract](./protocol-and-compression.md)** — Non-blocking IOS socket timeouts, `SIZE`/`REST`/`STOR` wire sequences, control-first abort semantics, IOS `536 B` TCP MSS recovery, `.slpz` delta-DEFLATE specification, `.meta.json` / `.diag.json` schemas, and server requirements.
 - **[Real-Time Scheduling, Memory Map & Hardware Constraints](./threading-and-memory.md)** — Starlet thread priority hierarchy (`0x40` vs. `0x50` vs. `0x78`), adaptive loop pacing, MEM2 address map, `8 KB` stack & `16 KB` D-cache budgets, EXI DMA framing, and hardware fault-injection benchmark summary.

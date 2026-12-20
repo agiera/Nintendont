@@ -34,7 +34,7 @@ All files reside on the **secondary drive** (`usb:` when `UseUSB == 0`, `sd:` wh
 - Encodes the **exact same logical byte stream** as `currentFile`—the 15-byte header (with `0, 0, 0, 0` length, which the server reconstructs on decode), every raw event chunk, and the byte-identical UBJSON `metadata` footer from `buildSlpFooter()`—through `slpz_write(..., spoolFileSink)`, followed by `slpz_finish(spoolFileSink)` at game end.
 - **Retained on disk** in `/slpz/` after upload completion (only the `.ftpq` marker is unlinked).
 
-### 3. Binary Queue Marker (`/slpz/Game_<MAC>_<YYYYMMDD>T<HHMMSS>.ftpq`)
+### 3. Binary Queue Marker (`/ftpq/Game_<MAC>_<YYYYMMDD>T<HHMMSS>.ftpq`)
 
 Defined by `SlippiFtpQueueRecord` in `kernel/SlippiFileWriter.c` (**332 bytes**, big-endian ARM layout; loader accepts legacy 328-byte v1 records with `attempts = 0`):
 
@@ -47,7 +47,7 @@ Defined by `SlippiFtpQueueRecord` in `kernel/SlippiFileWriter.c` (**332 bytes**,
 | `0x148` | `u32` | `attempts` | Count of file-specific failures (`FR_*` other than missing file, `SLIPPI_FTP_UPLOAD_FAIL` / `ERROR` on start or finish). Used to prioritize `(lowest attempts, newest timestamp)` and apply `30 s` backoff after `>= 3` failures. |
 
 > [!NOTE]
-> **Write-Amplification Avoidance:** `.ftpq` is **not** rewritten after every `10 KB` FTP send pass. It is written at most **3 times during a healthy or stalled match**: (1) created with `{offset=0, complete=0}` at match start, (2) updated on a mid-game send failure or at match end `{offset=spoolSentOffset, complete=1}`, and (3) deleted via `removeFtpQueueRecord()` (`f_unlink`) as soon as FTP confirms `226 Transfer complete`.
+> **Dedicated Queue Directory & Write-Amplification Avoidance:** Queue markers live in `/ftpq/` (`SLIPPI_FTPQ_DIR = "/ftpq"`) instead of `/slpz/`, keeping `/slpz/` strictly `.slpz`-only and ensuring `findNewestFtpQueue()` scans stay `O(1)` even with thousands of archived `.slpz` files. `.ftpq` is **not** rewritten after every `10 KB` FTP send pass. It is written at most **3 times during a healthy or stalled match**: (1) created with `{offset=0, complete=0}` at match start (creating `/ftpq` lazily on `FR_NO_PATH`), (2) updated on a mid-game send failure or at match end `{offset=spoolSentOffset, complete=1}`, and (3) deleted via `removeFtpQueueRecord()` (`f_unlink`) as soon as FTP confirms `226 Transfer complete`.
 
 ---
 
@@ -175,7 +175,7 @@ Whenever Melee is idle on menus or Character Select (`reader.lastReadResult.byte
 1. **Idle Scan Gating (`backlogMayExist`):**
    An in-memory `backlogMayExist` flag prevents idle `10 Hz` USB directory scans when the queue is empty. It is initialized `true` on boot, set `true` on USB hot-insert or whenever a match leaves an undrained `.ftpq`, and cleared to `false` as soon as `findNewestFtpQueue()` finds zero completed `.ftpq` entries (also resetting `backlogRetryTimer` and `backlogRecord.attempts`).
 2. **Discovery (`findNewestFtpQueue` — Lowest Attempts, Then Newest):**
-   Scans `usb:/slpz` (or `sd:/slpz`) for `*.ftpq` files whose `loadFtpQueueRecord()` succeeds with `record.complete == 1`. Selection chooses `(lowest record.attempts, lexicographically newest filename)`: unattempted replays (`attempts == 0`) still drain **newest-first** (`Game_<MAC>_<YYYYMMDD>T<HHMMSS>.ftpq`), while any file-specific failure (`attempts++`) immediately lets older queued matches jump ahead instead of head-of-line blocking the queue.
+   Scans `usb:/ftpq` (or `sd:/ftpq`) for `*.ftpq` files whose `loadFtpQueueRecord()` succeeds with `record.complete == 1`. Selection chooses `(lowest record.attempts, lexicographically newest filename)`: unattempted replays (`attempts == 0`) still drain **newest-first** (`Game_<MAC>_<YYYYMMDD>T<HHMMSS>.ftpq`), while any file-specific failure (`attempts++`) immediately lets older queued matches jump ahead instead of head-of-line blocking the queue.
 3. **Orphan Cleanup & Resumable Start:**
    - If opening `record.local_path` fails with `FR_NO_FILE` or `FR_NO_PATH`, the orphaned `.ftpq` marker is immediately unlinked without arming a retry timer. Other `f_open` errors increment `attempts` and back off.
    - Calls `slippi_ftp_start_spooled_upload(record.local_path, record.remote_path, /*send_metadata=*/false, /*max_resume_offset=*/(u32)f_size(&backlogFile))` under `slippi_ftp_set_spooled_deadline(0, 0, true)`.
