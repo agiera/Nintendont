@@ -29,7 +29,7 @@ IOS schedules runnable threads strictly by priority (higher numeric value preemp
 | State | `cycle_delay_ms` | Effective Drain Rate Ceiling | Purpose |
 |---|---|---|---|
 | **Normal Steady State** (in-game or idle) | **`100 ms`** (`THREAD_CYCLE_TIME_MS`) | `~100 KB/s` (`10,000 B` / `100 ms`) | Comfortably exceeds singles (`~28–47 KB/s`) and 4-ICs doubles (`~74 KB/s`) while yielding 90%+ of wall time. |
-| **Disk Backlog Catch-Up** (`(hasFile \|\| hasSpoolFile) && remaining_backlog >= 64 KB`) | **`10 ms`** | `~1,000 KB/s` raw | Rapidly drains multi-hundred-KB `SlipMem` accumulation after a USB hiccup or 5 s FTP stall without starving main-drive disc reads. |
+| **Disk Backlog Catch-Up** (`(hasFile \|\| hasSpoolFile) && remaining_backlog >= 16 KB`) | **`1 ms`** (`FTP_CATCHUP_CYCLE_TIME_MS`) | CPU/USB-bound at prio `0x40` | Rapidly drains multi-KB `SlipMem` accumulation into sector-aligned `16 KB` `.slp` + `8 KB` `.slpz` buffers while `_main` (`0x50`) and `DIReadThread` (`0x78`) freely preempt it. |
 | **Between-Game `.ftpq` Drain** (`backlogActive`) | **`10 ms`** | `~1,000 KB/s` compressed | Drains queued `.slpz` matches rapidly during short CSS/stage-select windows between tournament games. |
 | **Direct-Stream FTP Catch-Up** (`ftp_streaming && !hasFile && !hasSpoolFile && remaining_backlog >= 10 KB`) | **`1 ms`** (`FTP_CATCHUP_CYCLE_TIME_MS`) | CPU/network-bound at prio `0x40` | Drains post-handshake game-start backlog in FTP-only mode while remaining preemptible by `_main` (`0x50`). |
 

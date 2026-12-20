@@ -71,7 +71,7 @@ stateDiagram-v2
 
     state InMatch {
         MatchStart : Open .slp and .slpz, write 15B headers, create .ftpq (defer FTP connect)
-        DiskWrite : Write raw .slp + encoded .slpz; coalesced f_sync every 2000 ms
+        DiskWrite : Write raw .slp (16 KB aligned buf) + encoded .slpz (8 KB aligned buf); coalesced f_sync every 5000 ms
         BackpressureCheck : Check SlipMem pending bytes (SlipMemCursor - nextReadPos)
         FtpCatchup : Start or pump spooled FTP (SIZE/REST, <= 10 KB, 5s stall window)
 
@@ -80,7 +80,7 @@ stateDiagram-v2
         BackpressureCheck --> FtpCatchup : pending < 1.5 MB (SLIPMEM_SIZE / 2)
         BackpressureCheck --> AdvanceCursor : pending >= 1.5 MB (shed FTP, drain RAM to USB)
         FtpCatchup --> AdvanceCursor
-        AdvanceCursor --> DiskWrite : next cycle (100 ms normal, 10 ms if >= 64 KB backlog)
+        AdvanceCursor --> DiskWrite : next cycle (100 ms normal, 1 ms if >= 16 KB backlog)
     }
 
     InMatch --> GameEnd : isGameEnd (0x39)
@@ -106,18 +106,18 @@ stateDiagram-v2
 In direct-stream mode (`!dual_spool_this_game`), `SlippiHandlerThread` must open the FTP control socket, authenticate, upload `.meta.json`, negotiate `PASV`, and issue `STOR` during `isNewGame` before streaming the 15-byte header. Over congested venue Wi-Fi, that multi-RTT handshake can take `1–4 seconds`, allowing tens of kilobytes to accumulate in `SlipMem`.
 
 In **Hybrid Dual-Spool Mode**, `isNewGame` performs **zero network I/O**:
-1. Opens `currentFile` (`/Slippi/*.slp`) and writes the 15-byte header.
-2. Opens `spoolFile` (`/slpz/*.slpz`), resets the `.slpz` encoder (`slpz_reset()`), and writes + syncs the compressed 15-byte header.
+1. Opens `currentFile` (`/Slippi/*.slp`) and buffers the 15-byte header in `slpWriteBuf[0..14]` (avoiding an unaligned 15-byte `f_write` / `f_sync`).
+2. Opens `spoolFile` (`/slpz/*.slpz`), resets the `.slpz` encoder (`slpz_reset()`), and buffers the compressed 15-byte header in `spoolWriteBuf` (no immediate `f_sync`).
 3. Constructs `ftp_remote_path` (inserting `.<nickname>` before `.slp` and prepending `ftp_directory`) and writes the initial `.ftpq` record (`complete = 0`).
-4. Immediately proceeds to drain the first `readBuf` (`<= 10,000 B`) to both local files before attempting `slippi_ftp_start_spooled_upload()`.
+4. Immediately proceeds to drain the first `readBuf` (`<= 10,000 B`) to both local buffers before attempting `slippi_ftp_start_spooled_upload()`.
 
-### 2. Disk-First Execution & Coalesced `2000 ms` `f_sync`
+### 2. Disk-First Execution, Sector-Aligned Buffering & Coalesced `5000 ms` `f_sync`
 
 Every loop iteration with `bytesRead > 0` executes local disk writes **before** touching the network:
-1. `f_write(&currentFile, readBuf, wrote, &slpWrote)`
-2. `writeSlpzToSpool(readBuf, wrote, doPeriodicSync)`
+1. `writeSlpBuffered(&currentFile, readBuf, wrote, &slpConsumed)` (flushes in 32-byte-aligned **`16 KB`** / 32-sector chunks from `slpWriteBuf`)
+2. `writeSlpzToSpool(readBuf, wrote, doPeriodicSync)` (buffers `slpz_write()` output inside `spoolFileSink` and flushes in 32-byte-aligned **`8 KB`** / 16-sector chunks from `spoolWriteBuf`)
 
-Because FAT32/exFAT `f_sync()` updates directory entries and FAT tables (requiring multiple USB bulk-only SCSI `WRITE(10)` transactions), calling `f_sync()` every `100 ms` would bottleneck slow USB flash drives. Instead, `doPeriodicSync` triggers once every **`USB_SYNC_INTERVAL_MS` (`2000 ms`)**, flushing both `currentFile` and `spoolFile` in lockstep and bounding power-loss exposure on the spool to at most 2 seconds while keeping per-cycle USB latency minimal.
+Buffering both headers keeps `currentFile.fptr` and `spoolFile.fptr` on exact 512-byte sector boundaries for the entire match, hitting FatFs's direct multi-sector `disk_write()` path with zero `_FS_TINY` `fs->win` read-modify-write thrashing and zero `transferbuffer` bounce copies in `usbstorage.c`. Because FAT32/exFAT `f_sync()` updates directory entries and FAT tables (requiring multiple USB bulk-only SCSI `WRITE(10)` transactions), `doPeriodicSync` triggers once every **`USB_SYNC_INTERVAL_MS` (`5000 ms`)**, keeping per-cycle USB latency minimal while flushing all remaining buffered bytes cleanly at `isGameEnd`.
 
 ### 3. `SlipMem` 50% Backpressure Gate (`1.5 MB` Threshold)
 
@@ -136,8 +136,8 @@ if (pending < SLIPMEM_SIZE / 2) {
     - Data send pass (`sendSlpzFileAvailable`): **`1,500 ms`** soft chunk yield (`FTP_INGAME_SEND_YIELD_MS`, returns `0` without tearing down a healthy slow TCP connection) and **`3,000 ms`** hard socket abort (`FTP_INGAME_SEND_ABORT_MS`).
     - **`SlipMem` high-water abort:** Any active in-game FTP wait loop aborts immediately if `SlippiRestoreReadPos() - (memReadPos + wrote) >= SLIPMEM_SIZE / 2` (`1.5 MB`), yielding the thread back to USB draining.
   - Because `.slpz` achieves roughly **4×–6× compression** on Melee frame data, `10,000` compressed bytes correspond to `~40–60 KB` of raw replay data (~0.8–1.2 seconds of gameplay), allowing FTP to catch up rapidly after a Wi-Fi stall while capping per-cycle socket work.
-  - `sendSlpzFileAvailable()` saves `restorePos = f_tell(&spoolFile)`, seeks to `*sentOffset`, reads `1024 B` chunks, transmits them via `slippi_ftp_stream_encoded_data()`, and restores `f_lseek(&spoolFile, restorePos)` so subsequent `spoolFileSink` appends always land at EOF.
-- **At or above `1.5 MB`:** All FTP operations are **completely skipped** for that cycle, and `cycle_delay_ms` drops from `100 ms` to **`10 ms`** (triggered whenever `remaining_backlog >= 65536`). `SlippiHandlerThread` dedicates 100% of its I/O budget to draining `SlipMem` onto USB until the ring buffer drops back below 50%, preventing `SLP_READ_OVERFLOW` (`~20–32 seconds` of remaining ring buffer headroom even at 4-Ice-Climbers doubles peak data rates).
+  - `sendSlpzFileAvailable()` saves `restorePos = f_tell(&spoolFile)`, seeks to `*sentOffset`, reads 32-byte-aligned `2048 B` chunks, transmits them via `slippi_ftp_stream_encoded_data()`, and restores `f_lseek(&spoolFile, restorePos)` so subsequent `spoolFileSink` appends always land at EOF.
+- **At or above `1.5 MB`:** All FTP operations are **completely skipped** for that cycle, and `cycle_delay_ms` drops from `100 ms` to **`1 ms`** (triggered whenever `remaining_backlog >= 16 KB`). `SlippiHandlerThread` dedicates 100% of its I/O budget to draining `SlipMem` onto USB until the ring buffer drops back below 50%, preventing `SLP_READ_OVERFLOW` (`~20–32 seconds` of remaining ring buffer headroom even at 4-Ice-Climbers doubles peak data rates).
 
 ### 4. Decoupled Fault Isolation Between `.slp` and `.slpz`
 
@@ -158,7 +158,7 @@ When `SlippiMemoryRead()` encounters `SLP_CMD_RECEIVE_GAME_END` (`0x39`), `isGam
 
 1. **Shared Footer Construction:** `buildSlpFooter(footer, &reader)` runs **once** into a `2048 B` static buffer, assembling `startAt`, `lastFrame`, `consoleNick`, validated per-port SI controller metadata (`SlippiReadControllerMetadata(0..3)`), and `playedOn: "nintendont"`. Both `.slp` and `.slpz` receive these exact bytes.
 2. **Immediate `.slp` Finalization & Close:** `completeFileWithFooter(&currentFile, footer, writePos, writtenByteCount)` checks every `f_write`/`f_lseek`/`f_sync` result and `f_close(&currentFile)` runs **before** any spool finalization or `5–15 s` FTP `SHUT_WR`/`226` wait, shrinking the post-`"GAME!"` power-off / USB-yank `.slp` corruption window to `<100 ms`.
-3. **Spool Completion & Queue Promotion:** `writeSlpzToSpool(footer, writePos, false)` + `slpz_finish(spoolFileSink)` + `f_sync(&spoolFile)` emit the final `BFINAL=1` DEFLATE block. `.ftpq` is saved with **`complete = 1`** and `offset = spoolSentOffset`—making the replay crash-safe for future backlog drain even if power or Wi-Fi drops immediately afterward.
+3. **Spool Completion & Queue Promotion:** `writeSlpzToSpool(footer, writePos, false)` + `slpz_finish(spoolFileSink)` + `flushSpoolBuffer()` + `f_sync(&spoolFile)` emit the final `BFINAL=1` DEFLATE block and flush any trailing partial buffer. `.ftpq` is saved with **`complete = 1`** and `offset = spoolSentOffset`—making the replay crash-safe for future backlog drain even if power or Wi-Fi drops immediately afterward.
 4. **Active Stream Drain (Preemptible):** If `ftp_streaming_this_game` is active, `sendSlpzFileAvailable(&spoolFile, &spoolSentOffset, 0xFFFFFFFFu, 0, true)` runs under `slippi_ftp_set_spooled_deadline(0, 0, true)` (aborting promptly if `gameState.inGame` latches true for a quick rematch), followed by `slippi_ftp_finish_stream_upload()` (`SHUT_WR` drain + `226`). On `226`, `.ftpq` is immediately unlinked. If draining or finishing fails, `ftp_streaming_this_game` is cleared to arm step 7.
 5. **Close & Verify Local Files:** `spoolFile` is synced and closed; finalized `.slp` and `.slpz` files are verified via `f_open_secondary_drive(..., FA_READ)`.
 6. **Diagnostics Sidecar (`.diag.json` v3):** `slippi_ftp_upload_diagnostics(ftp_remote_path)` uploads `<remote_path>.diag.json` immediately after file verification (recording `storage.slp_ok`, `storage.spool_ok`, `storage.usb_max_write_ms`, and `storage.pending_ftpq_count`).
