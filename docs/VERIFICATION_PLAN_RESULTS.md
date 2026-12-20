@@ -117,12 +117,12 @@ Live results ledger tracking hardware execution of [VERIFICATION_PLAN.md](./VERI
 
 | Test / Match | Fault Profile | Frames | `>20 / >25 ms` | `max_dt` | `max_loop` (`>5ms`) | `backlog` | `stalls` | `cancel` | USB `.slp` | Server SHA-256 / Status |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---|---|
-| **T2.1a** (`185220`) | `4.5 s` `PASS` delay | 18,221 | `12 / 0` | `22.13 ms` | `975 µs` (`0`) | **`403 KB`** | `0` | `0` | PASS (`19.37 MB`) | Staged `4,091,960 / 4,600,508 B` (`89%`, resuming via `SIZE`/`REST`) |
+| **T2.1a** (`185220`) | `4.5 s` `PASS` delay | 18,221 | `12 / 0` | `22.13 ms` | `975 µs` (`0`) | **`403 KB`** | `0` | `0` | PASS (`19.37 MB`) | **EXACT** (`d3c2f3c0`, completed via cross-reboot `SIZE`/`REST`) |
 | **T2.1b** (`201355`) | `STOR_DATA` `.meta.json` blackhole | 7,324 | `6 / 0` | `22.18 ms` | `565 µs` (`0`) | **`1,045 KB`** | `2,567` | `0` | PASS (`8.07 MB`) | **EXACT** (`7558dced`) |
 | *(false start)* (`201710`) | Yoshi's instead of Dreamland | 154 | `0 / 0` | `19.37 ms` | `970 µs` (`0`) | **`202 KB`** | `3` | `0` | PASS (`212 KB`) | **EXACT** (`a3c81c91`) |
 | **T2.2** (`201754` / CSV `201741`) | `4.0 s/KB` trickle (`slow-data`) | 15,300 | `15 / 0` | `21.67 ms` | `567 µs` (`0`) | **`1,563 KB`** (`49.7%`) | `5,071` | `0` | PASS (`15.65 MB`) | **EXACT** (`06a290b6`) |
 
-- **Newest-First Drain & Monotonic `SIZE`/`REST` Resume Verified:** After `slippi-replay-hosting-server-ftp-1` restarted, the Wii drained **`201754` → `201710` → `201355`** newest-first to exact SHA-256 completion and unlinked each `.ftpq` marker. It then began monotonically resuming the `4.60 MB` `185220.slpz` across 5 Wi-Fi stalls (`0 → 418,192 B → 2,372,288 B → 3,520,480 B → 3,747,864 B → 4,091,960 B`, `attempts=0` preserved across network disconnects), leaving `508,548 B` staged for automatic cross-power-cycle resume on next idle CSS boot.
+- **Newest-First Drain & Cross-Reboot `SIZE`/`REST` Resume Verified:** After `slippi-replay-hosting-server-ftp-1` restarted, the Wii drained **`201754` → `201710` → `201355`** newest-first to exact SHA-256 completion and unlinked each `.ftpq` marker. It then monotonically resumed the `4.60 MB` `185220.slpz` across 5 Wi-Fi stalls (`0 → 418,192 B → 2,372,288 B → 3,520,480 B → 3,747,864 B → 4,091,960 B`, `attempts=0` preserved across network disconnects), and automatically finished the remaining `508,548 B` on the next boot (`21:43 UTC`), unlinked `.ftpq`, and matched USB `.slp` SHA-256 **`d3c2f3c0`**. **15 / 15** completed replays now verified bit-for-bit identical between USB and FTP server.
 - **Result:** **T2.1 PASS, T2.2 PASS** (`cancel_reason = 0`, `loop_over_5ms = 0`, `0` `>25 ms` frames, `max_backlog < 1,572,864 B` on every match). **T2.3** (Disk-Full Cliff) remains **PENDING**.
 
 ## Suite 3 — Match Boundaries, Rapid Restart, Hotplug & Power-Cut Safety *(Pending)*
