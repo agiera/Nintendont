@@ -30,7 +30,9 @@ extern char *strrchr(const char *s, int c);
 #define FTP_INGAME_SEND_ABORT_MS   3000
 #define SLIPPI_SLPZ_DIR "/slpz"
 #define SLIPPI_FTPQ_DIR "/ftpq"
-#define USB_SYNC_INTERVAL_MS 2000
+#define USB_SYNC_INTERVAL_MS 5000
+#define SLP_WRITE_BUF_SIZE   16384
+#define SPOOL_WRITE_BUF_SIZE 8192
 
 #define FOOTER_BUFFER_LENGTH 2048
 
@@ -62,6 +64,10 @@ extern u8 wifi_mac_address[6]; // Used to identify replays
 // File object
 FIL currentFile;
 static FIL spoolFile;
+static u8 slpWriteBuf[SLP_WRITE_BUF_SIZE] ALIGNED(32);
+static u32 slpWriteLen = 0;
+static u8 spoolWriteBuf[SPOOL_WRITE_BUF_SIZE] ALIGNED(32);
+static u32 spoolWriteLen = 0;
 
 // vars for metadata generation
 u32 gameStartTime;
@@ -257,16 +263,103 @@ static void recordUsbWriteDuration(u32 startTicks)
 		diag->usb_max_write_ms = ms;
 }
 
-static int spoolFileSink(const u8 *data, u32 len)
+static int writeSlpRaw(FIL *file, const u8 *data, u32 len)
 {
 	UINT wrote = 0;
 	u32 writeStart = read32(HW_TIMER);
 	SlippiLagUsbBegin();
-	FRESULT res = f_write(&spoolFile, data, len, &wrote);
+	FRESULT res = f_write(file, data, len, &wrote);
 	SlippiLagUsbEnd();
 	recordUsbWriteDuration(writeStart);
+	if (replaysLED && res == FR_OK && wrote > 0)
+		flashLED();
 	if (res != FR_OK || wrote != len)
 		return -1;
+	return 0;
+}
+
+static int flushSlpBuffer(FIL *file)
+{
+	if (slpWriteLen == 0)
+		return 0;
+	if (writeSlpRaw(file, slpWriteBuf, slpWriteLen) < 0)
+		return -1;
+	slpWriteLen = 0;
+	return 0;
+}
+
+static int writeSlpBuffered(FIL *file, const u8 *data, u32 len, u32 *consumed)
+{
+	u32 done = 0;
+	while (done < len)
+	{
+		if (slpWriteLen == SLP_WRITE_BUF_SIZE)
+		{
+			if (flushSlpBuffer(file) < 0)
+			{
+				if (consumed)
+					*consumed = done;
+				return -1;
+			}
+		}
+		u32 space = SLP_WRITE_BUF_SIZE - slpWriteLen;
+		u32 rem = len - done;
+		u32 take = rem < space ? rem : space;
+		memcpy(slpWriteBuf + slpWriteLen, data + done, take);
+		slpWriteLen += take;
+		done += take;
+		if (slpWriteLen == SLP_WRITE_BUF_SIZE)
+		{
+			if (flushSlpBuffer(file) < 0)
+			{
+				if (consumed)
+					*consumed = done;
+				return -1;
+			}
+		}
+	}
+	if (consumed)
+		*consumed = done;
+	return 0;
+}
+
+static int flushSpoolBuffer(void)
+{
+	if (spoolWriteLen == 0)
+		return 0;
+	UINT wrote = 0;
+	u32 writeStart = read32(HW_TIMER);
+	SlippiLagUsbBegin();
+	FRESULT res = f_write(&spoolFile, spoolWriteBuf, spoolWriteLen, &wrote);
+	SlippiLagUsbEnd();
+	recordUsbWriteDuration(writeStart);
+	if (res != FR_OK || wrote != spoolWriteLen)
+		return -1;
+	spoolWriteLen = 0;
+	return 0;
+}
+
+static int spoolFileSink(const u8 *data, u32 len)
+{
+	while (len > 0)
+	{
+		if (spoolWriteLen == SPOOL_WRITE_BUF_SIZE)
+		{
+			if (flushSpoolBuffer() < 0)
+				return -1;
+		}
+		u32 space = SPOOL_WRITE_BUF_SIZE - spoolWriteLen;
+		u32 take = len < space ? len : space;
+		memcpy(spoolWriteBuf + spoolWriteLen, data, take);
+		spoolWriteLen += take;
+		data += take;
+		len -= take;
+		if (spoolWriteLen == SPOOL_WRITE_BUF_SIZE)
+		{
+			if (flushSpoolBuffer() < 0)
+				return -1;
+		}
+	}
 	return 0;
 }
 
@@ -298,7 +391,7 @@ static int copyString(char *destination, u32 capacity, const char *source)
 
 static int sendSlpzFileAvailable(FIL *file, u32 *sentOffset, u32 byteLimit, u32 yieldBudgetMs, bool abortOnGameStart)
 {
-	static u8 buffer[1024];
+	static u8 buffer[2048] ALIGNED(32);
 	FSIZE_t restorePos = f_tell(file);
 	FSIZE_t fileSize = f_size(file);
 	UINT readBytes = 0;
@@ -496,9 +589,8 @@ void writeHeader(FIL *file)
 {
 	u8 header[] = {'{', 'U', 3, 'r', 'a', 'w', '[', '$', 'U', '#', 'l', 0, 0, 0, 0};
 
-	u32 wrote;
-	f_write(file, header, sizeof(header), &wrote);
-	f_sync(file);
+	slpWriteLen = 0;
+	writeSlpBuffered(file, header, sizeof(header), NULL);
 }
 
 /* Validate that buf[0..len) is a UBJSON object containing only string
@@ -716,7 +808,9 @@ static u32 buildSlpFooter(u8 *footer, SlpGameReader *reader)
 static bool completeFileWithFooter(FIL *file, const u8 *footer, u32 writePos, u32 writtenByteCount)
 {
 	UINT wrote = 0;
-	if (f_write(file, footer, writePos, &wrote) != FR_OK || wrote != writePos)
+	if (writeSlpBuffered(file, footer, writePos, NULL) < 0)
+		return false;
+	if (flushSlpBuffer(file) < 0)
 		return false;
 	if (f_lseek(file, 11) != FR_OK)
 		return false;
@@ -831,6 +925,8 @@ static u32 SlippiHandlerThread(void *arg)
 				failedToMount = false;
 				hasFile = false;
 				hasSpoolFile = false;
+				slpWriteLen = 0;
+				spoolWriteLen = 0;
 				mounted = false;
 				usb_ready = false;
 				backlogMayExist = false;
@@ -897,10 +993,12 @@ static u32 SlippiHandlerThread(void *arg)
 					if (hasFile) {
 						f_close(&currentFile);
 						hasFile = false;
+						slpWriteLen = 0;
 					}
 					if (hasSpoolFile) {
 						f_close(&spoolFile);
 						hasSpoolFile = false;
+						spoolWriteLen = 0;
 					}
 					if (storage_enabled && (!use_usb || mounted))
 						SlippiLagWriteCsvSecondary();
@@ -954,6 +1052,8 @@ static u32 SlippiHandlerThread(void *arg)
 			spoolFileName[0] = '\0';
 			hasFile = false;
 			hasSpoolFile = false;
+			slpWriteLen = 0;
+			spoolWriteLen = 0;
 			writtenByteCount = 0;
 			ftp_streaming_this_game = false;
 			spoolSentOffset = 0;
@@ -1016,9 +1116,10 @@ static u32 SlippiHandlerThread(void *arg)
 								flashLED();
 							hasSpoolFile = true;
 							spoolHealthy = true;
+							spoolWriteLen = 0;
 							slpz_reset();
 							u8 header[] = {'{', 'U', 3, 'r', 'a', 'w', '[', '$', 'U', '#', 'l', 0, 0, 0, 0};
-							if (writeSlpzToSpool(header, sizeof(header), true) < 0)
+							if (writeSlpzToSpool(header, sizeof(header), false) < 0)
 							{
 								dbgprintf("SlippiFileWriter: Failed to spool compressed replay header\r\n");
 								spoolHealthy = false;
@@ -1251,39 +1352,31 @@ static u32 SlippiHandlerThread(void *arg)
 			if (hasFile)
 			{
 				writerDiag.stage = 60;
-				UINT slpWrote = 0;
-				u32 writeStart = read32(HW_TIMER);
-				SlippiLagUsbBegin();
-				FRESULT writeResult = f_write(&currentFile, readBuf, wrote, &slpWrote);
-				recordUsbWriteDuration(writeStart);
-				if (replaysLED && writeResult == FR_OK && slpWrote > 0)
-					flashLED();
-				if (writeResult != FR_OK || slpWrote != wrote)
+				u32 slpConsumed = 0;
+				if (writeSlpBuffered(&currentFile, readBuf, wrote, &slpConsumed) < 0)
 				{
-					SlippiLagUsbEnd();
 					if (!dual_spool_this_game && !ftp_streaming_this_game)
 					{
-						wrote = slpWrote;
+						wrote = slpConsumed;
 						if (wrote == 0)
 							continue;
 					}
 					else
 					{
-						dbgprintf("SlippiFileWriter: Failed to write uncompressed replay (%d, %u/%u)\r\n",
-							writeResult, slpWrote, wrote);
+						dbgprintf("SlippiFileWriter: Failed to write uncompressed replay (%u/%u)\r\n",
+							slpConsumed, wrote);
 						f_close(&currentFile);
 						hasFile = false;
+						slpWriteLen = 0;
 					}
 				}
-				else
+				else if (doPeriodicSync)
 				{
-					if (doPeriodicSync)
-					{
-						u32 syncStart = read32(HW_TIMER);
-						f_sync(&currentFile);
-						recordUsbWriteDuration(syncStart);
-					}
+					u32 syncStart = read32(HW_TIMER);
+					SlippiLagUsbBegin();
+					f_sync(&currentFile);
 					SlippiLagUsbEnd();
+					recordUsbWriteDuration(syncStart);
 				}
 			}
 
@@ -1376,8 +1469,8 @@ static u32 SlippiHandlerThread(void *arg)
 		u64 remaining_backlog = SlippiRestoreReadPos() - memReadPos;
 		if (ftp_streaming_this_game && !hasFile && !hasSpoolFile && remaining_backlog >= READ_BUF_SIZE)
 			cycle_delay_ms = FTP_CATCHUP_CYCLE_TIME_MS;
-		else if ((hasFile || hasSpoolFile) && remaining_backlog >= 65536)
-			cycle_delay_ms = 10;
+		else if ((hasFile || hasSpoolFile) && remaining_backlog >= SLP_WRITE_BUF_SIZE)
+			cycle_delay_ms = FTP_CATCHUP_CYCLE_TIME_MS;
 
 		if (reader.lastReadResult.isGameEnd) 
 		{
@@ -1413,6 +1506,7 @@ static u32 SlippiHandlerThread(void *arg)
 					writerDiag.stage = 71;
 					if (writeSlpzToSpool(footer, writePos, false) < 0 ||
 						slpz_finish(spoolFileSink) < 0 ||
+						flushSpoolBuffer() < 0 ||
 						f_sync(&spoolFile) != FR_OK)
 					{
 						dbgprintf("SlippiFileWriter: Failed to finalize compressed replay spool\r\n");
@@ -1575,6 +1669,8 @@ static u32 SlippiHandlerThread(void *arg)
 				writtenByteCount = 0;
 				hasFile = false;
 				hasSpoolFile = false;
+				slpWriteLen = 0;
+				spoolWriteLen = 0;
 				ftp_streaming_this_game = false;
 				dual_spool_this_game = false;
 				spoolFinalized = false;
