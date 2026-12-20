@@ -29,6 +29,7 @@ extern char *strrchr(const char *s, int c);
 #define FTP_INGAME_SEND_YIELD_MS   1500
 #define FTP_INGAME_SEND_ABORT_MS   3000
 #define SLIPPI_SLPZ_DIR "/slpz"
+#define SLIPPI_FTPQ_DIR "/ftpq"
 #define USB_SYNC_INTERVAL_MS 2000
 
 #define FOOTER_BUFFER_LENGTH 2048
@@ -359,11 +360,19 @@ typedef struct
 static int buildFtpQueuePath(const char *slpzPath, char *queuePath, u32 pathLen)
 {
 	u32 len = strlen(slpzPath);
-	if (len < 5 || strcmp(slpzPath + len - 5, ".slpz") != 0 ||
-		len + 1 >= pathLen)
+	u32 slpzPrefixLen = sizeof(SLIPPI_SLPZ_DIR "/") - 1;
+	u32 ftpqPrefixLen = sizeof(SLIPPI_FTPQ_DIR "/") - 1;
+	u32 stemLen;
+	if (len <= slpzPrefixLen + 5 ||
+		strncmp(slpzPath, SLIPPI_SLPZ_DIR "/", slpzPrefixLen) != 0 ||
+		strcmp(slpzPath + len - 5, ".slpz") != 0)
 		return -1;
-	memcpy(queuePath, slpzPath, len - 5);
-	memcpy(queuePath + len - 5, ".ftpq", 6);
+	stemLen = len - slpzPrefixLen - 5;
+	if (ftpqPrefixLen + stemLen + 6 > pathLen)
+		return -1;
+	memcpy(queuePath, SLIPPI_FTPQ_DIR "/", ftpqPrefixLen);
+	memcpy(queuePath + ftpqPrefixLen, slpzPath + slpzPrefixLen, stemLen);
+	memcpy(queuePath + ftpqPrefixLen + stemLen, ".ftpq", 6);
 	return 0;
 }
 
@@ -373,6 +382,12 @@ static int saveFtpQueueRecord(const char *queuePath, const SlippiFtpQueueRecord 
 	UINT written = 0;
 	FRESULT result = f_open_secondary_drive(
 		&queueFile, queuePath, FA_CREATE_ALWAYS | FA_WRITE);
+	if (result == FR_NO_PATH)
+	{
+		f_mkdir_secondary_drive(SLIPPI_FTPQ_DIR);
+		result = f_open_secondary_drive(
+			&queueFile, queuePath, FA_CREATE_ALWAYS | FA_WRITE);
+	}
 	if (result != FR_OK)
 		return -1;
 	result = f_write(&queueFile, record, sizeof(*record), &written);
@@ -427,7 +442,7 @@ static int findNewestFtpQueue(char *queuePath, u32 pathLen, u32 *outCount)
 	char candidate[FTP_QUEUE_PATH_MAX];
 	u32 bestAttempts = 0xFFFFFFFFu;
 	u32 count = 0;
-	const char *directoryPath = ConfigGetUseUSB() ? "sd:" SLIPPI_SLPZ_DIR : "usb:" SLIPPI_SLPZ_DIR;
+	const char *directoryPath = ConfigGetUseUSB() ? "sd:" SLIPPI_FTPQ_DIR : "usb:" SLIPPI_FTPQ_DIR;
 	if (outCount)
 		*outCount = 0;
 	newest[0] = '\0';
@@ -453,9 +468,9 @@ static int findNewestFtpQueue(char *queuePath, u32 pathLen, u32 *outCount)
 		filename[len] = '\0';
 		if (len <= 5 || strcmp(filename + len - 5, ".ftpq") != 0)
 			continue;
-		if (sizeof(SLIPPI_SLPZ_DIR "/") - 1 + len >= sizeof(candidate))
+		if (sizeof(SLIPPI_FTPQ_DIR "/") - 1 + len >= sizeof(candidate))
 			continue;
-		_sprintf(candidate, SLIPPI_SLPZ_DIR "/%s", filename);
+		_sprintf(candidate, SLIPPI_FTPQ_DIR "/%s", filename);
 		if (loadFtpQueueRecord(candidate, &record) < 0 || !record.complete)
 			continue;
 		count++;
@@ -471,9 +486,9 @@ static int findNewestFtpQueue(char *queuePath, u32 pathLen, u32 *outCount)
 	if (outCount)
 		*outCount = count;
 	if (!queuePath || newest[0] == '\0' ||
-	    sizeof(SLIPPI_SLPZ_DIR "/") - 1 + strlen(newest) >= pathLen)
+	    sizeof(SLIPPI_FTPQ_DIR "/") - 1 + strlen(newest) >= pathLen)
 		return 0;
-	_sprintf(queuePath, SLIPPI_SLPZ_DIR "/%s", newest);
+	_sprintf(queuePath, SLIPPI_FTPQ_DIR "/%s", newest);
 	return 1;
 }
 
