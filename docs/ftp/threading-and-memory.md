@@ -42,8 +42,8 @@ Because the Triforce arcade DIMM feature is disabled in Slippi Nintendont, its `
 | ARM Physical Address (PPC Cached `+0x80000000`) | Size | Region / Symbol | Owner & Cache Coherency |
 |---|---|---|---|
 | `0x12B80000 – 0x12E7FFFF` | `3.0 MB` (`0x300000`) | `SlipMem` circular replay buffer (`SlippiMemory.c`) | Written by `_main` (`EXI.c` → `SlippiMemoryWrite`); read by `SlippiHandlerThread` & `SlippiNetworkHandlerThread`. Holds **~65 s** of singles or **~41 s** of 4-ICs doubles. |
-| `0x12F00000 – 0x12F5FFFF` | `384 KB` (`0x60000`) | Kernel `.init` + `.text` | Starlet code (`kernel/kernel.ld`). |
-| `0x12F60000 – 0x12FDFFFF` | `512 KB` (`0x80000`) | Kernel `.rodata` + `.data` + `.bss` | Holds all static `FIL`, `DIR`, `readBuf`, `.slpz` `window`/`head`, and FTP buffers. |
+| `0x12F00000 – 0x12F4FFFF` | `320 KB` (`0x50000`) | Kernel `.init` + `.text` | Starlet code (`kernel/kernel.ld`). |
+| `0x12F50000 – 0x12FDFFFF` | `576 KB` (`0x90000`) | Kernel `.rodata` + `.data` + `.bss` | Holds all static `FIL`, `DIR`, `readBuf`, `.slpz` `window`/`head`, aligned USB write buffers, and FTP buffers. |
 | `0x12FE0000 – 0x12FEFFFF` | `64 KB` (`0x10000`) | Thread stacks | `__slippi_stack_size = 0x2000` (`8 KB`). |
 | `0x13003500 – 0x130035FF` | `256 B` | `slippi_settings` (`slippi_console.dat`) | Loaded & `DCFlushRange`/`DCStoreRange`d by PPC loader; read by ARM (`kernel/Config.h`). |
 | `0x13004000 – 0x13004FFF` | `4 KB` | `ncfg` (`NIN_CFG`) | Loaded by PPC loader; `sync_before_read` on ARM (`ConfigSyncBeforeRead`). |

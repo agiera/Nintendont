@@ -44,15 +44,15 @@ __net_failsafe_stack_addr = __ven_change_stack_addr + __net_failsafe_stack_size;
 
 MEMORY {
 
-	code		: ORIGIN = 0x12F00000,	LENGTH = 0x60000
-	data		: ORIGIN = 0x12F60000,	LENGTH = 0x80000
+	code		: ORIGIN = 0x12F00000,	LENGTH = 0x50000
+	data		: ORIGIN = 0x12F50000,	LENGTH = 0x90000
 	stack		: ORIGIN = 0x12FE0000,	LENGTH = 0x10000
 }
 
 PHDRS
 {
 	code  PT_LOAD AT ( 0x12F00000 );
-	data  PT_LOAD AT ( 0x12F60000 );
+	data  PT_LOAD AT ( 0x12F50000 );
 	stack PT_LOAD AT ( 0x12FE0000 );
 }
 
@@ -75,7 +75,7 @@ SECTIONS
 		. = ALIGN(4);
 	} >code :code
 
-	.rodata (0x12F60000) : AT( 0x12F60000 )
+	.rodata (0x12F50000) : AT( 0x12F50000 )
 	{
 		*(.rodata)
 		*all.rodata*(*)
@@ -85,7 +85,7 @@ SECTIONS
 		. = ALIGN(4);
 	} >data :data
 
-	.data (0x12F60000 + SIZEOF(.rodata)) : AT( 0x12F60000 + SIZEOF(.rodata) )
+	.data (0x12F50000 + SIZEOF(.rodata)) : AT( 0x12F50000 + SIZEOF(.rodata) )
 	{
 		*(.data)
 		*(.data.*)
@@ -93,7 +93,7 @@ SECTIONS
 		. = ALIGN(4);
 	} >data :data
 
-	.bss (0x12F60000 + SIZEOF(.rodata) + SIZEOF(.data)) : AT( 0x12F60000 + SIZEOF(.rodata) + SIZEOF(.data) )
+	.bss (0x12F50000 + SIZEOF(.rodata) + SIZEOF(.data)) : AT( 0x12F50000 + SIZEOF(.rodata) + SIZEOF(.data) )
 	{
 		__bss_start = . ;
 		*(.dynbss)
