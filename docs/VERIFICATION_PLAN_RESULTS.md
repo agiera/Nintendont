@@ -43,8 +43,8 @@ Live results ledger tracking hardware execution of [VERIFICATION_PLAN.md](./VERI
 | **Suite 1** | **T1.2** — 4-ICs FoD A/B Equivalence | G1 | **PASS** | `38ce037` / `9b2e9be` | `n=5` `LAG-CMP` vs `n=6` `LAG-CTL`; `p=0.715` (`over_20ms`), `p=0.584` (`p99_dt_us`), `loop_over_5ms=0` |
 | **Suite 1** | **T1.3** — Shared EHCI + USB LAN + Port `51441` | G1, G2 | PENDING | — | Requires ASIX `0b95:7720` USB Ethernet |
 | **Suite 1** | **T1.4** — Reverse Drive Mapping (`UseUSB=1`) | G1, G2 | PENDING | — | `usb:` ISO, `sd:` replays, 5-min match |
-| **Suite 2** | **T2.1** — Slow-Loris + `.meta.json` Blackhole | G1, G2 | PENDING *(next)* | `9b2e9be` | 8-min 4-ICs Dreamland |
-| **Suite 2** | **T2.2** — Sub-Timeout Trickle Torture | G1, G2 | PENDING *(next)* | `9b2e9be` | 6-min 4-ICs Dreamland (`slow-data`) |
+| **Suite 2** | **T2.1** — Slow-Loris + `.meta.json` Blackhole | G1, G2 | **PASS** | `9b2e9be` | `T2.1a` (`185220`, `403 KB` backlog) & `T2.1b` (`201355`, `1,045 KB` backlog), `cancel=0`, `loop_over_5ms=0`, valid `.slp` on USB |
+| **Suite 2** | **T2.2** — Sub-Timeout Trickle Torture | G1, G2 | **PASS** | `9b2e9be` | `201754` (`1,563 KB` < `1,573 KB` 50% gate across `5,071` stalls), `cancel=0`, `loop_over_5ms=0`, exact SHA-256 (`06a290b6`) |
 | **Suite 2** | **T2.3** — Disk-Full Cliff | G1, G2 | PENDING *(next)* | `9b2e9be` | Filler file leaving limited free space |
 | **Suite 3** | **T3.1** — Offline `Salty Runback` Blitz | G2, G3 | PENDING | `9b2e9be` | 5 × 1-min rapid rematch offline |
 | **Suite 3** | **T3.2** — 1 s Post-`"GAME!"` Power-Cut / Yank | G2 | PENDING | `9b2e9be` | Blackhole `226` ACK |
@@ -113,9 +113,17 @@ Live results ledger tracking hardware execution of [VERIFICATION_PLAN.md](./VERI
 
 ---
 
-## Suite 2 — `SlipMem` & USB Survival Under Network Torture *(Pending)*
+## Suite 2 — `SlipMem` & USB Survival Under Network Torture (2026-12-20, `9b2e9be`)
 
-*(Results to be appended after `T2.1`, `T2.2`, and `T2.3` runs on `boot_mode_1_lag_cmp_9b2e9be.dol`.)*
+| Test / Match | Fault Profile | Frames | `>20 / >25 ms` | `max_dt` | `max_loop` (`>5ms`) | `backlog` | `stalls` | `cancel` | USB `.slp` | Server SHA-256 / Status |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---|---|
+| **T2.1a** (`185220`) | `4.5 s` `PASS` delay | 18,221 | `12 / 0` | `22.13 ms` | `975 µs` (`0`) | **`403 KB`** | `0` | `0` | PASS (`19.37 MB`) | Staged `4,091,960 / 4,600,508 B` (`89%`, resuming via `SIZE`/`REST`) |
+| **T2.1b** (`201355`) | `STOR_DATA` `.meta.json` blackhole | 7,324 | `6 / 0` | `22.18 ms` | `565 µs` (`0`) | **`1,045 KB`** | `2,567` | `0` | PASS (`8.07 MB`) | **EXACT** (`7558dced`) |
+| *(false start)* (`201710`) | Yoshi's instead of Dreamland | 154 | `0 / 0` | `19.37 ms` | `970 µs` (`0`) | **`202 KB`** | `3` | `0` | PASS (`212 KB`) | **EXACT** (`a3c81c91`) |
+| **T2.2** (`201754` / CSV `201741`) | `4.0 s/KB` trickle (`slow-data`) | 15,300 | `15 / 0` | `21.67 ms` | `567 µs` (`0`) | **`1,563 KB`** (`49.7%`) | `5,071` | `0` | PASS (`15.65 MB`) | **EXACT** (`06a290b6`) |
+
+- **Newest-First Drain & Monotonic `SIZE`/`REST` Resume Verified:** After `slippi-replay-hosting-server-ftp-1` restarted, the Wii drained **`201754` → `201710` → `201355`** newest-first to exact SHA-256 completion and unlinked each `.ftpq` marker. It then began monotonically resuming the `4.60 MB` `185220.slpz` across 5 Wi-Fi stalls (`0 → 418,192 B → 2,372,288 B → 3,520,480 B → 3,747,864 B → 4,091,960 B`, `attempts=0` preserved across network disconnects), leaving `508,548 B` staged for automatic cross-power-cycle resume on next idle CSS boot.
+- **Result:** **T2.1 PASS, T2.2 PASS** (`cancel_reason = 0`, `loop_over_5ms = 0`, `0` `>25 ms` frames, `max_backlog < 1,572,864 B` on every match). **T2.3** (Disk-Full Cliff) remains **PENDING**.
 
 ## Suite 3 — Match Boundaries, Rapid Restart, Hotplug & Power-Cut Safety *(Pending)*
 
