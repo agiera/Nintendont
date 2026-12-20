@@ -20,6 +20,7 @@
 #define SLIPPI_LAG_FIL_ADDR   0x13082000
 #define SLIPPI_LAG_BUF_ADDR   0x13084000
 #define SLIPPI_LAG_MAX_FRAMES 31744
+#define SLIPPI_LAG_DIR        "/lag"
 
 /* 2 seconds in HW_TIMER ticks (~1,898,437.5 Hz) before touching main drive. */
 #define SLIPPI_LAG_MAIN_WRITE_DELAY_TICKS (2u * 1898438u)
@@ -547,14 +548,14 @@ static int write_csv_to_drive(bool secondary)
 		lag.csv_pending_main = 0;
 
 	if (secondary)
-		f_mkdir_secondary_drive("/Slippi");
+		f_mkdir_secondary_drive(SLIPPI_LAG_DIR);
 	else
-		f_mkdir_main_drive("/Slippi");
+		f_mkdir_main_drive(SLIPPI_LAG_DIR);
 
 	char pathStr[64];
 	struct tm *tmp = gmtime(&lag.match_start_wall_time);
 	_sprintf(pathStr,
-		"/Slippi/lag_%s_%02X%02X%02X%02X%02X%02X_%04d%02d%02dT%02d%02d%02d.csv",
+		SLIPPI_LAG_DIR "/lag_%s_%02X%02X%02X%02X%02X%02X_%04d%02d%02dT%02d%02d%02d.csv",
 		lag_mode_prefix(),
 		wifi_mac_address[0], wifi_mac_address[1], wifi_mac_address[2],
 		wifi_mac_address[3], wifi_mac_address[4], wifi_mac_address[5],
