@@ -68,6 +68,7 @@ static u8 slpWriteBuf[SLP_WRITE_BUF_SIZE] ALIGNED(32);
 static u32 slpWriteLen = 0;
 static u8 spoolWriteBuf[SPOOL_WRITE_BUF_SIZE] ALIGNED(32);
 static u32 spoolWriteLen = 0;
+static bool usbDiskFull = false;
 
 // vars for metadata generation
 u32 gameStartTime;
@@ -274,7 +275,11 @@ static int writeSlpRaw(FIL *file, const u8 *data, u32 len)
 	if (replaysLED && res == FR_OK && wrote > 0)
 		flashLED();
 	if (res != FR_OK || wrote != len)
+	{
+		if (res == FR_OK && wrote < len)
+			usbDiskFull = true;
 		return -1;
+	}
 	return 0;
 }
 
@@ -334,7 +339,11 @@ static int flushSpoolBuffer(void)
 	SlippiLagUsbEnd();
 	recordUsbWriteDuration(writeStart);
 	if (res != FR_OK || wrote != spoolWriteLen)
+	{
+		if (res == FR_OK && wrote < spoolWriteLen)
+			usbDiskFull = true;
 		return -1;
+	}
 	spoolWriteLen = 0;
 	return 0;
 }
@@ -484,10 +493,12 @@ static int saveFtpQueueRecord(const char *queuePath, const SlippiFtpQueueRecord 
 	if (result != FR_OK)
 		return -1;
 	result = f_write(&queueFile, record, sizeof(*record), &written);
+	if (result == FR_OK && written < sizeof(*record))
+		usbDiskFull = true;
 	if (result == FR_OK && written == sizeof(*record))
 		result = f_sync(&queueFile);
 	FRESULT closeResult = f_close(&queueFile);
-	return result == FR_OK && closeResult == FR_OK ? 0 : -1;
+	return result == FR_OK && written == sizeof(*record) && closeResult == FR_OK ? 0 : -1;
 }
 
 static int loadFtpQueueRecord(const char *queuePath, SlippiFtpQueueRecord *record)
@@ -870,6 +881,7 @@ static u32 SlippiHandlerThread(void *arg)
 	bool mounted = storage_enabled && (use_usb ? (usb_inserted_init && devices[1] != NULL && devices[1]->fs_type != 0) : true);
 	bool failedToMount = storage_enabled && use_usb && usb_inserted_init && !mounted;
 	bool backlogMayExist = mounted;
+	usbDiskFull = false;
 	writerDiagUpdateUsb(usb_inserted_init, mounted, failedToMount);
 	writerDiag.stage = 11;
 	u32 cycle_delay_ms = THREAD_CYCLE_TIME_MS;
@@ -927,6 +939,7 @@ static u32 SlippiHandlerThread(void *arg)
 				hasSpoolFile = false;
 				slpWriteLen = 0;
 				spoolWriteLen = 0;
+				usbDiskFull = false;
 				mounted = false;
 				usb_ready = false;
 				backlogMayExist = false;
@@ -946,6 +959,7 @@ static u32 SlippiHandlerThread(void *arg)
 
 					mounted = true;
 					backlogMayExist = true;
+					usbDiskFull = false;
 				}
 				else
 				{
@@ -1001,6 +1015,7 @@ static u32 SlippiHandlerThread(void *arg)
 						spoolWriteLen = 0;
 					}
 					if (storage_enabled && (!use_usb || mounted))
+						if (!usbDiskFull)
 						SlippiLagWriteCsvSecondary();
 					if (ftp_enabled)
 						slippi_ftp_upload_diagnostics(ftp_remote_path);
@@ -1041,13 +1056,14 @@ static u32 SlippiHandlerThread(void *arg)
 			}
 			slippi_ftp_reset_diagnostics();
 			gameStartTime = GetCurrentTime();
-			diagnostic->usb_ready = usb_ready ? 1 : 0;
+			bool storage_writable = storage_enabled && usb_ready && !usbDiskFull;
+			diagnostic->usb_ready = storage_writable ? 1 : 0;
 			diagnostic->rtc_epoch_suspect = (gameStartTime < 1577836800u) ? 1 : 0;
 			char *fileName = generateFileName(true);
 #if SLIPPI_LAG_MODE == SLIPPI_LAG_MODE_UNCOMPRESSED
 			dual_spool_this_game = false;
 #else
-			dual_spool_this_game = storage_enabled && ftp_enabled && usb_ready;
+			dual_spool_this_game = storage_writable && ftp_enabled;
 #endif
 			spoolFileName[0] = '\0';
 			hasFile = false;
@@ -1064,7 +1080,7 @@ static u32 SlippiHandlerThread(void *arg)
 			ftpQueuePath[0] = '\0';
 			currentQueueAvailable = false;
 
-			if (storage_enabled && usb_ready)
+			if (storage_writable)
 			{
 				// Create folder if it doesn't exist yet
 				f_mkdir_secondary_drive("/Slippi");
@@ -1182,6 +1198,27 @@ static u32 SlippiHandlerThread(void *arg)
 							ftpQueuePath, &currentQueueRecord) == 0;
 					if (!currentQueueAvailable)
 						dbgprintf("SlippiFileWriter: Failed to create FTP backlog marker\r\n");
+				}
+
+				if (usbDiskFull)
+				{
+					dbgprintf("SlippiFileWriter: Secondary drive full at match start; falling back to direct FTP stream\r\n");
+					if (hasFile) {
+						f_close(&currentFile);
+						hasFile = false;
+						slpWriteLen = 0;
+					}
+					if (hasSpoolFile) {
+						f_close(&spoolFile);
+						hasSpoolFile = false;
+						spoolWriteLen = 0;
+					}
+					if (ftpQueuePath[0] != '\0')
+						removeFtpQueueRecord(ftpQueuePath);
+					dual_spool_this_game = false;
+					spoolHealthy = false;
+					currentQueueAvailable = false;
+					diagnostic->usb_ready = 0;
 				}
 
 				// In dual mode, finish the disk write before doing network setup.
@@ -1612,7 +1649,8 @@ static u32 SlippiHandlerThread(void *arg)
 						}
 					}
 
-					SlippiLagWriteCsvSecondary();
+					if (!usbDiskFull)
+						SlippiLagWriteCsvSecondary();
 
 					diagnostic->slp_ok = slpFinalized ? 1 : 0;
 					diagnostic->spool_ok = spoolFinalized ? 1 : 0;
