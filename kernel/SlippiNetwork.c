@@ -299,6 +299,7 @@ s32 startServer()
 		{
 			server_retries = 0;
 			NetRequestReconnect();
+			mdelay(250);
 			return err;
 		}
 
@@ -322,6 +323,7 @@ s32 startServer()
 		{
 			server_retries = 0;
 			NetRequestReconnect();
+			mdelay(250);
 			return res;
 		}
 
@@ -343,6 +345,7 @@ s32 startServer()
 		{
 			server_retries = 0;
 			NetRequestReconnect();
+			mdelay(250);
 			return res;
 		}
 
@@ -602,7 +605,14 @@ static bool ensureNetworkReady(void)
 	if (NetReconnectRequested())
 	{
 		if (gameState.inGame)
-			return NetIsReady();
+		{
+			if (!NetIsReady() || server_sock < 0)
+			{
+				mdelay(250);
+				return false;
+			}
+			return true;
+		}
 
 		NetMarkNotReady();
 		if (client.socket >= 0)
@@ -620,8 +630,11 @@ static bool ensureNetworkReady(void)
 			mdelay(20);
 		}
 
-		if (slippi_ftp_is_busy() || SlippiNetworkBroadcastIsBusy())
+		if (gameState.inGame || slippi_ftp_is_busy() || SlippiNetworkBroadcastIsBusy())
+		{
+			mdelay(250);
 			return false;
+		}
 
 		NetDisconnect();
 	}

@@ -136,7 +136,8 @@ bool NetCheckHostIp(void)
 
 void NetRequestReconnect(void)
 {
-	NetworkReconnectRequested = 1;
+	if (NetworkReady || top_fd >= 0)
+		NetworkReconnectRequested = 1;
 }
 
 bool NetReconnectRequested(void)
@@ -152,6 +153,7 @@ void NetMarkNotReady(void)
 void NetDisconnect(void)
 {
 	NetworkReady = 0;
+	NetworkReconnectRequested = 0;
 	current_ip_address = 0;
 	s32 old_fd = top_fd;
 	top_fd = -1;
