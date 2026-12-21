@@ -480,7 +480,7 @@ void listenForClient()
 	server_poll[0].events = POLLIN;
 	server_poll[0].revents = 0;
 
-	s32 res = poll(top_fd, server_poll, 1, 1000);
+	s32 res = poll(top_fd, server_poll, 1, 0);
 	if (res < 0)
 	{
 		dbgprintf("WARN: server poll returned %d, server restart\r\n", res);
@@ -492,7 +492,7 @@ void listenForClient()
 
 	if (res == 0)
 	{
-		if (!gameState.inGame &&
+		if (!gameState.inGame && !slippi_ftp_is_busy() &&
 		    TicksToSecs(read32(HW_TIMER) - last_link_check_ticks) >= IDLE_LINK_CHECK_SECS)
 		{
 			last_link_check_ticks = read32(HW_TIMER);
@@ -502,6 +502,7 @@ void listenForClient()
 				NetRequestReconnect();
 			}
 		}
+		mdelay(250);
 		return;
 	}
 

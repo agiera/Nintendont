@@ -104,14 +104,23 @@ void slippi_ftp_clear_spooled_deadline(void) {
 static bool spooled_pass_expired(void) {
 	if (!spooled_deadline_active)
 		return false;
-	if (spooled_deadline_abort_on_game && gameState.inGame)
+	if (spooled_deadline_abort_on_game && gameState.inGame) {
+		if (!diagnostic_upload && !diagnostics.abort_reason)
+			diagnostics.abort_reason = SLIPPI_FTP_ABORT_DEADLINE_GAME;
 		return true;
+	}
 	if (spooled_deadline_budget_ms > 0 &&
-	    elapsed_ms(spooled_deadline_start) >= spooled_deadline_budget_ms)
+	    elapsed_ms(spooled_deadline_start) >= spooled_deadline_budget_ms) {
+		if (!diagnostic_upload && !diagnostics.abort_reason)
+			diagnostics.abort_reason = SLIPPI_FTP_ABORT_DEADLINE_BUDGET;
 		return true;
+	}
 	if (spooled_deadline_check_mem &&
-	    (SlippiRestoreReadPos() - spooled_deadline_mem_pos) >= (SLIPMEM_SIZE / 2))
+	    (SlippiRestoreReadPos() - spooled_deadline_mem_pos) >= (SLIPMEM_SIZE / 2)) {
+		if (!diagnostic_upload && !diagnostics.abort_reason)
+			diagnostics.abort_reason = SLIPPI_FTP_ABORT_DEADLINE_MEM;
 		return true;
+	}
 	return false;
 }
 
@@ -1146,10 +1155,10 @@ static int transfer_exact(int socket, char *buf, int length, int is_send) {
 	int bytes_transferred;
 	u32 progress_timer = read32(HW_TIMER);
 	// Dual-mode disk spooling must keep advancing even when FTP stalls. Give
-	// resumable sends a short window, then let the next low-backlog pass retry.
+	// blocking/idle sends a 30 s window; in-game spooled sends use non-blocking
+	// slippi_ftp_try_send_spooled() instead.
 	const int retry_delay_ms = 50;
-	const u32 retry_timeout_ms =
-		(stream_upload.spooled && socket == stream_upload.data_socket && gameState.inGame) ? 8000 : 30000;
+	const u32 retry_timeout_ms = 30000;
 	bool fast_wake = false;
 
 	while (remaining > 0) {
@@ -1168,6 +1177,7 @@ static int transfer_exact(int socket, char *buf, int length, int is_send) {
 				u32 stalled_ms = elapsed_ms(progress_timer);
 				if (stalled_ms > diagnostics.max_stall_ms)
 					diagnostics.max_stall_ms = stalled_ms;
+				stream_upload.last_progress_ticks = read32(HW_TIMER);
 				tcp_restore_mss(socket);
 			}
 			remaining -= bytes_transferred;
@@ -1177,6 +1187,7 @@ static int transfer_exact(int socket, char *buf, int length, int is_send) {
 			if (!diagnostic_upload && socket == stream_upload.data_socket) {
 				diagnostics.last_socket_error = 0;
 				diagnostics.cancel_reason = 2;
+				diagnostics.abort_reason = SLIPPI_FTP_ABORT_PEER_CLOSED;
 			}
 			// Connection closed by peer; nothing more can be sent on this socket.
 			dbgprintf("FTP: Connection closed by peer during transfer\r\n");
@@ -1193,6 +1204,9 @@ static int transfer_exact(int socket, char *buf, int length, int is_send) {
 			if (elapsed_ms(progress_timer) >= retry_timeout_ms) {
 				if (!diagnostic_upload && socket == stream_upload.data_socket) {
 					diagnostics.cancel_reason = 1;
+					diagnostics.abort_reason = (bytes_transferred == -6)
+						? SLIPPI_FTP_ABORT_STALL_TIMEOUT
+						: SLIPPI_FTP_ABORT_SOCKET_ERR;
 					diagnostics.max_stall_ms = elapsed_ms(progress_timer);
 					diagnostics.net_ip_at_timeout = NetCheckHostIp() ? 1 : 0;
 				}
@@ -1501,6 +1515,7 @@ stream_pasv_success: ;
 	stream_upload.active = 1;
 	stream_upload.bytes_uploaded = resume_offset;
 	stream_upload.resume_offset = resume_offset;
+	stream_upload.last_progress_ticks = read32(HW_TIMER);
 	stream_upload.spooled = resume_spool ? 1 : 0;
 	stream_upload.client = &stream_client;
 	strncpy(stream_upload.remote_filename, remote_path, sizeof(stream_upload.remote_filename) - 1);
@@ -1553,6 +1568,72 @@ static int slippi_ftp_stream_encoded_data_impl(const void* data, u32 size) {
 
 	stream_upload.bytes_uploaded += size;
 	return SLIPPI_FTP_SUCCESS;
+}
+
+static int slippi_ftp_try_send_spooled_impl(const void* data, u32 size, u32* out_sent) {
+	extern s32 top_fd;
+	if (out_sent)
+		*out_sent = 0;
+	if (!stream_upload.active || !stream_upload.spooled ||
+	    stream_upload.data_socket < 0 || !data || size == 0) {
+		return SLIPPI_FTP_ERROR;
+	}
+
+	SlippiLagSendBegin();
+	s32 sent = sendto(top_fd, stream_upload.data_socket, (void*)data, (s32)size, 0);
+	SlippiLagSendEnd();
+
+	if (sent > 0) {
+		u32 stalled_ms = elapsed_ms(stream_upload.last_progress_ticks);
+		if (stalled_ms > diagnostics.max_stall_ms)
+			diagnostics.max_stall_ms = stalled_ms;
+		stream_upload.last_progress_ticks = read32(HW_TIMER);
+		diagnostics.bytes_sent += (u32)sent;
+		stream_upload.bytes_uploaded += (u32)sent;
+		tcp_restore_mss(stream_upload.data_socket);
+		if (out_sent)
+			*out_sent = (u32)sent;
+		return SLIPPI_FTP_SUCCESS;
+	}
+	if (sent == -6) {
+		u32 stalled_ms = elapsed_ms(stream_upload.last_progress_ticks);
+		diagnostics.stalls++;
+		diagnostics.eagain_yields++;
+		if (!diagnostics.first_stall_err)
+			diagnostics.first_stall_err = -6;
+		diagnostics.last_socket_error = -6;
+		if (stalled_ms >= 30000) {
+			diagnostics.cancel_reason = 1;
+			diagnostics.abort_reason = SLIPPI_FTP_ABORT_STALL_TIMEOUT;
+			if (stalled_ms > diagnostics.max_stall_ms)
+				diagnostics.max_stall_ms = stalled_ms;
+			diagnostics.net_ip_at_timeout = NetCheckHostIp() ? 1 : 0;
+			dbgprintf("FTP Stream: Non-blocking spooled stall timeout after %u ms\r\n", stalled_ms);
+			ftp_check_link_on_error(-6);
+			stream_upload.active = 0;
+			return SLIPPI_FTP_UPLOAD_FAIL;
+		}
+		return SLIPPI_FTP_SUCCESS;
+	}
+	if (sent == 0) {
+		diagnostics.last_socket_error = 0;
+		diagnostics.cancel_reason = 2;
+		diagnostics.abort_reason = SLIPPI_FTP_ABORT_PEER_CLOSED;
+		dbgprintf("FTP Stream: Connection closed by peer during non-blocking send\r\n");
+		stream_upload.active = 0;
+		return SLIPPI_FTP_UPLOAD_FAIL;
+	}
+
+	diagnostics.stalls++;
+	if (!diagnostics.first_stall_err)
+		diagnostics.first_stall_err = sent;
+	diagnostics.last_socket_error = sent;
+	diagnostics.cancel_reason = 1;
+	diagnostics.abort_reason = SLIPPI_FTP_ABORT_SOCKET_ERR;
+	dbgprintf("FTP Stream: Socket error during non-blocking send (%d)\r\n", sent);
+	ftp_check_link_on_error(sent);
+	stream_upload.active = 0;
+	return SLIPPI_FTP_UPLOAD_FAIL;
 }
 
 // Finish the streaming upload
@@ -1741,7 +1822,7 @@ static int slippi_ftp_upload_diagnostics_impl(const char* remote_path) {
 	len = _sprintf(payload,
 		"{\"version\":3,\"bytes_sent\":%u,\"stalls\":%u,\"max_stall_ms\":%u,"
 		"\"max_backlog\":%u,\"last_socket_error\":%d,\"start_result\":%d,"
-		"\"cancel_reason\":%d,\"footer_result\":%d,\"finish_result\":%d,"
+		"\"cancel_reason\":%d,\"abort_reason\":%u,\"eagain_yields\":%u,\"footer_result\":%d,\"finish_result\":%d,"
 		"\"fallback_result\":%d,\"local_available\":%d,\"game_end_seen\":%u,"
 		"\"tcp\":{\"mss_start\":%u,\"mss_min\":%u,\"raises\":%u,"
 		"\"raise_result\":%d,\"mss_after_raise\":%u},"
@@ -1750,7 +1831,7 @@ static int slippi_ftp_upload_diagnostics_impl(const char* remote_path) {
 		"\"ios_ver\":%u,\"ios_rev\":%u,\"rtc_epoch_suspect\":%u,",
 		diagnostics.bytes_sent, diagnostics.stalls, diagnostics.max_stall_ms,
 		diagnostics.max_backlog, diagnostics.last_socket_error, diagnostics.start_result,
-		diagnostics.cancel_reason, diagnostics.footer_result, diagnostics.finish_result,
+		diagnostics.cancel_reason, diagnostics.abort_reason, diagnostics.eagain_yields, diagnostics.footer_result, diagnostics.finish_result,
 		diagnostics.fallback_result, diagnostics.local_available, diagnostics.game_end_seen,
 		diagnostics.tcp.mss_start, diagnostics.tcp.mss_min, diagnostics.tcp.raises,
 		diagnostics.tcp.raise_result, diagnostics.tcp.mss_after_raise,
@@ -1846,6 +1927,14 @@ int slippi_ftp_stream_encoded_data(const void* data, u32 size) {
 	int res;
 	ftp_busy = 1;
 	res = slippi_ftp_stream_encoded_data_impl(data, size);
+	ftp_busy = 0;
+	return res;
+}
+
+int slippi_ftp_try_send_spooled(const void* data, u32 size, u32* out_sent) {
+	int res;
+	ftp_busy = 1;
+	res = slippi_ftp_try_send_spooled_impl(data, size, out_sent);
 	ftp_busy = 0;
 	return res;
 }

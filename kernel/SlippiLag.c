@@ -597,12 +597,14 @@ static int write_csv_to_drive(bool secondary)
 		pos += (u32)_sprintf(outbuf + pos,
 			"# ftp_bytes=%u,ftp_stalls=%u,ftp_max_stall_ms=%u,ftp_max_backlog=%u,"
 			"ftp_first_err=%d,ftp_last_err=%d,ftp_start=%d,ftp_cancel=%d,"
+			"ftp_abort=%u,ftp_yields=%u,"
 			"ftp_footer=%d,ftp_finish=%d,ftp_end=%u,tcp_mss=%u/%u/%u,"
 			"tcp_raises=%u,tcp_raise_res=%d,ip_to=%d,diag_stage=%d,"
 			"diag_res=%d,diag_conn_err=%d,net_rdy=%u,net_ip=%08x,"
 			"net_rec=%u,net_gen=%u,in_game=%u\r\n",
 			d->bytes_sent, d->stalls, d->max_stall_ms, d->max_backlog,
 			d->first_stall_err, d->last_socket_error, d->start_result, d->cancel_reason,
+			d->abort_reason, d->eagain_yields,
 			d->footer_result, d->finish_result, d->game_end_seen,
 			d->tcp.mss_start, d->tcp.mss_min, d->tcp.mss_after_raise,
 			d->tcp.raises, d->tcp.raise_result, d->net_ip_at_timeout,

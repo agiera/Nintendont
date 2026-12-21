@@ -560,8 +560,11 @@ s32 poll(s32 fd, struct pollsd *sds, s32 nsds, s32 timeout)
 	if (sds <= 0) return -28;
 	if (nsds <= 0) return -28;
 
-	struct pollsd *psds = (struct pollsd*)heap_alloc_aligned(0,
-			(nsds * sizeof(struct pollsd)), 32);
+	STACK_ALIGN(struct pollsd, stack_psds, 4, 32);
+	bool use_heap = (nsds > 4);
+	struct pollsd *psds = use_heap
+		? (struct pollsd*)heap_alloc_aligned(0, (nsds * sizeof(struct pollsd)), 32)
+		: stack_psds;
 	if (psds == NULL)
 		return -1;
 
@@ -573,6 +576,7 @@ s32 poll(s32 fd, struct pollsd *sds, s32 nsds, s32 timeout)
 	res = IOS_Ioctl(fd, IOCTL_SO_POLL, params, 8, psds, (nsds * sizeof(struct pollsd)));
 	memcpy(sds, psds, (nsds*sizeof(struct pollsd)));
 
-	heap_free(0, psds);
+	if (use_heap)
+		heap_free(0, psds);
 	return res;
 }

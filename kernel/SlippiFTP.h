@@ -26,6 +26,17 @@ typedef struct {
     char response_buffer[512];
 } slippi_ftp_client_t;
 
+// Explicit disconnect / abort reason codes for .diag.json and lag CSV
+#define SLIPPI_FTP_ABORT_NONE            0
+#define SLIPPI_FTP_ABORT_STALL_TIMEOUT   1
+#define SLIPPI_FTP_ABORT_PEER_CLOSED     2
+#define SLIPPI_FTP_ABORT_SOCKET_ERR      3
+#define SLIPPI_FTP_ABORT_DEADLINE_GAME   4
+#define SLIPPI_FTP_ABORT_DEADLINE_BUDGET 5
+#define SLIPPI_FTP_ABORT_DEADLINE_MEM    6
+#define SLIPPI_FTP_ABORT_FREAD_ERR       7
+#define SLIPPI_FTP_ABORT_RING_OVERFLOW   8
+
 // Streaming upload state
 typedef struct {
     int active;
@@ -34,6 +45,7 @@ typedef struct {
     char local_filepath[256];
     u32 bytes_uploaded;
     u32 resume_offset;
+    u32 last_progress_ticks;
     u8 spooled;
     slippi_ftp_client_t* client;
 } slippi_ftp_stream_t;
@@ -48,6 +60,7 @@ int slippi_ftp_start_stream_upload(const char* local_path, const char* remote_pa
 int slippi_ftp_start_spooled_upload(const char* local_path, const char* remote_path, bool send_metadata, u32 max_resume_offset);
 int slippi_ftp_stream_data(const void* data, u32 size);
 int slippi_ftp_stream_encoded_data(const void* data, u32 size);
+int slippi_ftp_try_send_spooled(const void* data, u32 size, u32* out_sent);
 int slippi_ftp_finish_stream_upload(void);
 void slippi_ftp_cancel_stream_upload(void);
 int slippi_ftp_is_stream_active(void);
@@ -87,10 +100,12 @@ typedef struct {
     int diag_connect_err;
     u32 usb_max_write_ms;
     u32 pending_ftpq_count;
+    u32 eagain_yields;
     u8 usb_ready;
     u8 slp_ok;
     u8 spool_ok;
     u8 rtc_epoch_suspect;
+    u8 abort_reason;
 } slippi_ftp_diagnostics_t;
 
 void slippi_ftp_reset_diagnostics(void);

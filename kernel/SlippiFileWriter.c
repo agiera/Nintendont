@@ -31,6 +31,9 @@ extern char *strrchr(const char *s, int c);
 #define FTP_INGAME_START_BUDGET_MS 10000
 #define FTP_INGAME_SEND_YIELD_MS   1500
 #define FTP_INGAME_SEND_ABORT_MS   8000
+#define FTP_INGAME_START_MAX_PENDING (SLIPMEM_SIZE / 8)
+#define FTP_INGAME_FEED_MAX_PENDING  (SLIPMEM_SIZE / 4)
+#define FTP_INGAME_EAGAIN_BACKOFF_MS 50
 #define SLIPPI_SLPZ_DIR "/slpz"
 #define SLIPPI_FTPQ_DIR "/ftpq"
 #define USB_SYNC_INTERVAL_MS 5000
@@ -384,6 +387,8 @@ static int writeSlpzToSpool(const u8 *data, u32 len, bool syncFile)
 		return -1;
 	if (!syncFile)
 		return 0;
+	if (flushSpoolBuffer() < 0)
+		return -1;
 	u32 syncStart = read32(HW_TIMER);
 	SlippiLagUsbBegin();
 	FRESULT syncRes = f_sync(&spoolFile);
@@ -401,7 +406,7 @@ static int copyString(char *destination, u32 capacity, const char *source)
 	return 0;
 }
 
-static int sendSlpzFileAvailable(FIL *file, u32 *sentOffset, u32 byteLimit, u32 yieldBudgetMs, bool abortOnGameStart)
+static int sendSlpzFileAvailable(FIL *file, u32 *sentOffset, u32 byteLimit, u32 yieldBudgetMs, bool abortOnGameStart, bool *outWouldBlock)
 {
 	static u8 buffer[FTP_SPOOL_READ_BUF_SIZE] ALIGNED(32);
 	FSIZE_t restorePos = f_tell(file);
@@ -412,15 +417,30 @@ static int sendSlpzFileAvailable(FIL *file, u32 *sentOffset, u32 byteLimit, u32 
 	u32 bytesSent = 0;
 	u32 passStart = read32(HW_TIMER);
 
+	if (outWouldBlock)
+		*outWouldBlock = false;
 	if (*sentOffset > fileSize)
+	{
+		slippi_ftp_diagnostics_t *diag = slippi_ftp_get_diagnostics();
+		if (!diag->abort_reason)
+			diag->abort_reason = SLIPPI_FTP_ABORT_FREAD_ERR;
 		return -1;
+	}
 	if (f_lseek(file, *sentOffset) != FR_OK)
+	{
+		slippi_ftp_diagnostics_t *diag = slippi_ftp_get_diagnostics();
+		if (!diag->abort_reason)
+			diag->abort_reason = SLIPPI_FTP_ABORT_FREAD_ERR;
 		return -1;
+	}
 
 	while (*sentOffset < fileSize && bytesSent < byteLimit && !sendFailed && !yielded)
 	{
 		if (abortOnGameStart && gameState.inGame)
 		{
+			slippi_ftp_diagnostics_t *diag = slippi_ftp_get_diagnostics();
+			if (!diag->abort_reason)
+				diag->abort_reason = SLIPPI_FTP_ABORT_DEADLINE_GAME;
 			sendFailed = 1;
 			break;
 		}
@@ -437,6 +457,9 @@ static int sendSlpzFileAvailable(FIL *file, u32 *sentOffset, u32 byteLimit, u32 
 			request = allowance;
 		if (f_read(file, buffer, request, &readBytes) != FR_OK || readBytes == 0)
 		{
+			slippi_ftp_diagnostics_t *diag = slippi_ftp_get_diagnostics();
+			if (!diag->abort_reason)
+				diag->abort_reason = SLIPPI_FTP_ABORT_FREAD_ERR;
 			sendFailed = 1;
 			break;
 		}
@@ -445,6 +468,9 @@ static int sendSlpzFileAvailable(FIL *file, u32 *sentOffset, u32 byteLimit, u32 
 		{
 			if (abortOnGameStart && gameState.inGame)
 			{
+				slippi_ftp_diagnostics_t *diag = slippi_ftp_get_diagnostics();
+				if (!diag->abort_reason)
+					diag->abort_reason = SLIPPI_FTP_ABORT_DEADLINE_GAME;
 				sendFailed = 1;
 				break;
 			}
@@ -457,18 +483,46 @@ static int sendSlpzFileAvailable(FIL *file, u32 *sentOffset, u32 byteLimit, u32 
 			u32 slice = readBytes - pos;
 			if (slice > FTP_SPOOL_SEND_SLICE)
 				slice = FTP_SPOOL_SEND_SLICE;
-			if (slippi_ftp_stream_encoded_data(buffer + pos, slice) != SLIPPI_FTP_SUCCESS)
+			if (yieldBudgetMs > 0)
 			{
-				sendFailed = 1;
-				break;
+				u32 actualSent = 0;
+				if (slippi_ftp_try_send_spooled(buffer + pos, slice, &actualSent) != SLIPPI_FTP_SUCCESS)
+				{
+					sendFailed = 1;
+					break;
+				}
+				pos += actualSent;
+				*sentOffset += actualSent;
+				bytesSent += actualSent;
+				if (actualSent < slice)
+				{
+					yielded = true;
+					if (outWouldBlock)
+						*outWouldBlock = true;
+					break;
+				}
 			}
-			pos += slice;
-			*sentOffset += slice;
-			bytesSent += slice;
+			else
+			{
+				if (slippi_ftp_stream_encoded_data(buffer + pos, slice) != SLIPPI_FTP_SUCCESS)
+				{
+					sendFailed = 1;
+					break;
+				}
+				pos += slice;
+				*sentOffset += slice;
+				bytesSent += slice;
+			}
 		}
 	}
 
 	FRESULT restoreResult = f_lseek(file, restorePos);
+	if (restoreResult != FR_OK)
+	{
+		slippi_ftp_diagnostics_t *diag = slippi_ftp_get_diagnostics();
+		if (!diag->abort_reason)
+			diag->abort_reason = SLIPPI_FTP_ABORT_FREAD_ERR;
+	}
 	return restoreResult == FR_OK && !sendFailed ? 0 : -1;
 }
 
@@ -871,8 +925,11 @@ static u32 SlippiHandlerThread(void *arg)
 	char ftpQueuePath[FTP_QUEUE_PATH_MAX];
 	u32 spoolSentOffset = 0;
 	u32 ftpStartAttemptTimer = 0;
+	u32 ftpSendBackoffTimer = 0;
 	u32 backlogRetryTimer = 0;
-	u32 lastUsbSyncTimer = read32(HW_TIMER);
+	u32 lastSlpSyncTimer = read32(HW_TIMER);
+	u32 lastSpoolSyncTimer = lastSlpSyncTimer;
+	bool spoolSyncArmed = false;
 	bool spoolFinalized = false;
 	bool spoolHealthy = false;
 	static SlippiFtpQueueRecord currentQueueRecord;
@@ -951,6 +1008,7 @@ static u32 SlippiHandlerThread(void *arg)
 				spoolHealthy = false;
 				spoolFinalized = false;
 				currentQueueAvailable = false;
+				ftpSendBackoffTimer = 0;
 
 				if (mounted)
 				{
@@ -1017,6 +1075,7 @@ static u32 SlippiHandlerThread(void *arg)
 			{
 				writerDiag.stage = 31;
 				diagnostic->cancel_reason = 3;
+				diagnostic->abort_reason = SLIPPI_FTP_ABORT_RING_OVERFLOW;
 				memReadPos = SlippiRestoreReadPos();
 
 				// Game data was lost, so the stream can never be a valid replay.
@@ -1098,6 +1157,7 @@ static u32 SlippiHandlerThread(void *arg)
 			ftp_streaming_this_game = false;
 			spoolSentOffset = 0;
 			ftpStartAttemptTimer = 0;
+			ftpSendBackoffTimer = 0;
 			spoolFinalized = false;
 			spoolHealthy = false;
 			ftp_remote_path[0] = '\0';
@@ -1167,7 +1227,9 @@ static u32 SlippiHandlerThread(void *arg)
 						}
 					}
 				}
-				lastUsbSyncTimer = read32(HW_TIMER);
+				lastSlpSyncTimer = read32(HW_TIMER);
+				lastSpoolSyncTimer = lastSlpSyncTimer;
+				spoolSyncArmed = false;
 			}
 
 			// FTP streaming is always attempted if enabled, regardless of USB
@@ -1350,7 +1412,7 @@ static u32 SlippiHandlerThread(void *arg)
 				writerDiag.stage = 52;
 				slippi_ftp_set_spooled_deadline(0, 0, true);
 				int sendResult = sendSlpzFileAvailable(
-					&backlogFile, &backlogSentOffset, FTP_IDLE_SPOOL_SEND_LIMIT, 0, true);
+					&backlogFile, &backlogSentOffset, FTP_IDLE_SPOOL_SEND_LIMIT, 0, true, NULL);
 				slippi_ftp_clear_spooled_deadline();
 				if (sendResult < 0)
 				{
@@ -1408,7 +1470,14 @@ static u32 SlippiHandlerThread(void *arg)
 				continue;
 			}
 
-			bool doPeriodicSync = TicksToMs(read32(HW_TIMER) - lastUsbSyncTimer) >= USB_SYNC_INTERVAL_MS;
+			bool doSlpSync = false;
+			bool doSpoolSync = false;
+			u32 nowTicks = read32(HW_TIMER);
+			if (hasFile && TicksToMs(nowTicks - lastSlpSyncTimer) >= USB_SYNC_INTERVAL_MS)
+				doSlpSync = true;
+			else if (hasSpoolFile && dual_spool_this_game && spoolHealthy &&
+			         TicksToMs(nowTicks - lastSpoolSyncTimer) >= (spoolSyncArmed ? (USB_SYNC_INTERVAL_MS / 2) : USB_SYNC_INTERVAL_MS))
+				doSpoolSync = true;
 
 			if (hasFile)
 			{
@@ -1431,31 +1500,40 @@ static u32 SlippiHandlerThread(void *arg)
 						slpWriteLen = 0;
 					}
 				}
-				else if (doPeriodicSync)
+				else if (doSlpSync)
 				{
 					u32 syncStart = read32(HW_TIMER);
 					SlippiLagUsbBegin();
 					f_sync(&currentFile);
 					SlippiLagUsbEnd();
 					recordUsbWriteDuration(syncStart);
+					lastSlpSyncTimer = read32(HW_TIMER);
+					if (!spoolSyncArmed)
+					{
+						spoolSyncArmed = true;
+						lastSpoolSyncTimer = lastSlpSyncTimer;
+					}
 				}
 			}
 
 			if (hasSpoolFile && dual_spool_this_game && spoolHealthy)
 			{
 				writerDiag.stage = 61;
-				if (writeSlpzToSpool(readBuf, wrote, doPeriodicSync) < 0)
+				if (writeSlpzToSpool(readBuf, wrote, doSpoolSync) < 0)
 				{
 					dbgprintf("SlippiFileWriter: Failed to write compressed replay spool\r\n");
 					spoolHealthy = false;
 					if (slippi_ftp_is_stream_active())
 						slippi_ftp_cancel_stream_upload();
 					ftp_streaming_this_game = false;
+					ftpSendBackoffTimer = 0;
+				}
+				else if (doSpoolSync)
+				{
+					spoolSyncArmed = false;
+					lastSpoolSyncTimer = read32(HW_TIMER);
 				}
 			}
-
-			if (doPeriodicSync && (hasFile || (dual_spool_this_game && hasSpoolFile && spoolHealthy)))
-				lastUsbSyncTimer = read32(HW_TIMER);
 
 			if (wrote == 0)
 				continue;
@@ -1477,48 +1555,56 @@ static u32 SlippiHandlerThread(void *arg)
 		if (dual_spool_this_game && hasSpoolFile && spoolHealthy && ftp_enabled && wrote > 0)
 		{
 			u64 pending = SlippiRestoreReadPos() - (memReadPos + wrote);
-			if (pending < SLIPMEM_SIZE / 2)
+			if (!ftp_streaming_this_game &&
+			    pending < FTP_INGAME_START_MAX_PENDING &&
+			    (!ftpStartAttemptTimer ||
+			     TicksToMs(read32(HW_TIMER) - ftpStartAttemptTimer) >= 5000))
 			{
 				writerDiag.stage = 62;
-				if (!ftp_streaming_this_game &&
-					(!ftpStartAttemptTimer ||
-					 TicksToMs(read32(HW_TIMER) - ftpStartAttemptTimer) >= 5000))
+				slippi_ftp_set_spooled_deadline(FTP_INGAME_START_BUDGET_MS, memReadPos + wrote, false);
+				int stream_result = slippi_ftp_start_spooled_upload(
+					spoolFileName, ftp_remote_path, spoolSentOffset == 0,
+					(u32)f_size(&spoolFile));
+				slippi_ftp_clear_spooled_deadline();
+				if (diagnostic->start_result == 1)
+					diagnostic->start_result = stream_result;
+				if (stream_result == SLIPPI_FTP_SUCCESS)
 				{
-					slippi_ftp_set_spooled_deadline(FTP_INGAME_START_BUDGET_MS, memReadPos + wrote, false);
-					int stream_result = slippi_ftp_start_spooled_upload(
-						spoolFileName, ftp_remote_path, spoolSentOffset == 0,
-						(u32)f_size(&spoolFile));
-					slippi_ftp_clear_spooled_deadline();
-					if (diagnostic->start_result == 1)
-						diagnostic->start_result = stream_result;
-					if (stream_result == SLIPPI_FTP_SUCCESS)
-					{
-						ftp_streaming_this_game = true;
-						spoolSentOffset = slippi_ftp_get_resume_offset();
-						ftpStartAttemptTimer = 0;
-					}
-					else
-						ftpStartAttemptTimer = read32(HW_TIMER);
+					ftp_streaming_this_game = true;
+					spoolSentOffset = slippi_ftp_get_resume_offset();
+					ftpStartAttemptTimer = 0;
+					ftpSendBackoffTimer = 0;
 				}
+				else
+					ftpStartAttemptTimer = read32(HW_TIMER);
+			}
 
-				if (ftp_streaming_this_game)
+			if (ftp_streaming_this_game &&
+			    pending < FTP_INGAME_FEED_MAX_PENDING &&
+			    pending < READ_BUF_SIZE &&
+			    (!ftpSendBackoffTimer ||
+			     TicksToMs(read32(HW_TIMER) - ftpSendBackoffTimer) >= FTP_INGAME_EAGAIN_BACKOFF_MS))
+			{
+				bool wouldBlock = false;
+				writerDiag.stage = 62;
+				int sendResult = sendSlpzFileAvailable(&spoolFile, &spoolSentOffset,
+					FTP_SPOOL_SEND_LIMIT, FTP_INGAME_SEND_YIELD_MS, false, &wouldBlock);
+				if (sendResult < 0)
 				{
-					slippi_ftp_set_spooled_deadline(FTP_INGAME_SEND_ABORT_MS, memReadPos + wrote, false);
-					int sendResult = sendSlpzFileAvailable(&spoolFile, &spoolSentOffset,
-						FTP_SPOOL_SEND_LIMIT, FTP_INGAME_SEND_YIELD_MS, false);
-					slippi_ftp_clear_spooled_deadline();
-					if (sendResult < 0)
+					slippi_ftp_cancel_stream_upload();
+					ftp_streaming_this_game = false;
+					ftpStartAttemptTimer = read32(HW_TIMER);
+					ftpSendBackoffTimer = 0;
+					if (currentQueueAvailable)
 					{
-						slippi_ftp_cancel_stream_upload();
-						ftp_streaming_this_game = false;
-						ftpStartAttemptTimer = read32(HW_TIMER);
-						if (currentQueueAvailable)
-						{
-							currentQueueRecord.offset = spoolSentOffset;
-							if (saveFtpQueueRecord(ftpQueuePath, &currentQueueRecord) < 0)
-								dbgprintf("SlippiFileWriter: Failed to update FTP backlog offset\r\n");
-						}
+						currentQueueRecord.offset = spoolSentOffset;
+						if (saveFtpQueueRecord(ftpQueuePath, &currentQueueRecord) < 0)
+							dbgprintf("SlippiFileWriter: Failed to update FTP backlog offset\r\n");
 					}
+				}
+				else
+				{
+					ftpSendBackoffTimer = wouldBlock ? read32(HW_TIMER) : 0;
 				}
 			}
 		}
@@ -1530,8 +1616,12 @@ static u32 SlippiHandlerThread(void *arg)
 		u64 remaining_backlog = SlippiRestoreReadPos() - memReadPos;
 		if (ftp_streaming_this_game && !hasFile && !hasSpoolFile && remaining_backlog >= READ_BUF_SIZE)
 			cycle_delay_ms = FTP_CATCHUP_CYCLE_TIME_MS;
-		else if ((hasFile || hasSpoolFile) && remaining_backlog >= SLP_WRITE_BUF_SIZE)
+		else if ((hasFile || hasSpoolFile) && remaining_backlog >= READ_BUF_SIZE)
 			cycle_delay_ms = FTP_CATCHUP_CYCLE_TIME_MS;
+		else if (dual_spool_this_game && hasSpoolFile && spoolHealthy && ftp_streaming_this_game &&
+		         !ftpSendBackoffTimer && f_size(&spoolFile) > spoolSentOffset &&
+		         (f_size(&spoolFile) - spoolSentOffset) >= FTP_SPOOL_SEND_LIMIT)
+			cycle_delay_ms = 10;
 
 		if (reader.lastReadResult.isGameEnd) 
 		{
@@ -1608,7 +1698,7 @@ static u32 SlippiHandlerThread(void *arg)
 						{
 							slippi_ftp_set_spooled_deadline(0, 0, true);
 							int drain_res = sendSlpzFileAvailable(&spoolFile, &spoolSentOffset,
-								0xFFFFFFFFu, 0, true);
+								0xFFFFFFFFu, 0, true, NULL);
 							slippi_ftp_clear_spooled_deadline();
 							if (drain_res < 0)
 								footer_result = SLIPPI_FTP_UPLOAD_FAIL;
