@@ -7,6 +7,7 @@
 # Grab some info from git to make versioning somewhat easier.
 GIT_BASE := $(shell git describe --dirty --always --tags)
 SLIPPI_LAG_MODE ?= 0
+SLIPPI_LAG_CSV ?= 0
 ifeq ($(SLIPPI_LAG_MODE),1)
 	GIT_VERSION := $(GIT_BASE) LAG-CMP
 else ifeq ($(SLIPPI_LAG_MODE),2)
@@ -40,7 +41,7 @@ CFLAGS	:= -mbig-endian -O3 -std=gnu89 -g -I. -Wall \
 	   -mcpu=arm926ej-s -msoft-float -mfloat-abi=soft \
 	   -fdata-sections -ffunction-sections -fno-builtin-toupper -fno-builtin-memcpy \
 	   -fno-builtin-memset -fno-builtin-memcmp -fno-builtin-malloc -fno-builtin-free \
-	   -DNIN_GIT_VERSION="\"$(GIT_VERSION)\"" -DSLIPPI_LAG_MODE=$(SLIPPI_LAG_MODE)
+	   -DNIN_GIT_VERSION="\"$(GIT_VERSION)\"" -DSLIPPI_LAG_MODE=$(SLIPPI_LAG_MODE) -DSLIPPI_LAG_CSV=$(SLIPPI_LAG_CSV)
 CPPFLAGS := -I. -I../fatfs -I../codehandler
 
 ASFLAGS	:= -mbig-endian -mcpu=arm926ej-s

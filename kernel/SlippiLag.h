@@ -7,6 +7,10 @@
 #define SLIPPI_LAG_MODE 0
 #endif
 
+#ifndef SLIPPI_LAG_CSV
+#define SLIPPI_LAG_CSV 0
+#endif
+
 #define SLIPPI_LAG_MODE_OFF          0
 #define SLIPPI_LAG_MODE_COMPRESSED   1
 #define SLIPPI_LAG_MODE_UNCOMPRESSED 2

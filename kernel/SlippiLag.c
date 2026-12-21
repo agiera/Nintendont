@@ -3,13 +3,15 @@
 #if SLIPPI_LAG_MODE != SLIPPI_LAG_MODE_OFF
 
 #include "SlippiMemory.h"
+#include "common.h"
+#include "string.h"
+
+#if SLIPPI_LAG_CSV
 #include "SlippiFTP.h"
 #include "SlippiFileWriter.h"
-#include "common.h"
 #include "debug.h"
 #include "ff_utf8.h"
 #include "net.h"
-#include "string.h"
 #include "vsprintf.h"
 
 /* Unused MEM2 region between controller metadata (0x13080020..0x13080AE0)
@@ -45,6 +47,7 @@ typedef struct {
 	u16 comp_us_10;
 	u16 send_us_10;
 } SlippiLagFrame;
+#endif
 
 static struct {
 	SlippiLagSummary summary;
@@ -100,6 +103,7 @@ static inline u32 lag_ticks_to_ms(u32 ticks)
 	return (u32)(((u64)ticks * 2262370ULL) >> 32);
 }
 
+#if SLIPPI_LAG_CSV
 static inline u16 encode_us_10(u32 us)
 {
 	if (us == 0)
@@ -111,6 +115,7 @@ static inline u16 encode_us_10(u32 us)
 		v = 65535;
 	return (u16)v;
 }
+#endif
 
 const char* SlippiLagModeName(void)
 {
@@ -125,6 +130,7 @@ const char* SlippiLagModeName(void)
 #endif
 }
 
+#if SLIPPI_LAG_CSV
 static const char* lag_mode_prefix(void)
 {
 #if SLIPPI_LAG_MODE == SLIPPI_LAG_MODE_COMPRESSED
@@ -137,6 +143,7 @@ static const char* lag_mode_prefix(void)
 	return "off";
 #endif
 }
+#endif
 
 void SlippiLagInit(void)
 {
@@ -272,7 +279,9 @@ static void lag_match_reset(void)
 	lag.prev_comp_seq = lag.comp_seq;
 	lag.prev_send_seq = lag.send_seq;
 	lag.prev_usb_seq = lag.usb_seq;
+#if SLIPPI_LAG_CSV
 	lag.match_start_wall_time = GetCurrentTime();
+#endif
 	lag.in_match = 1;
 }
 
@@ -290,7 +299,11 @@ static void lag_match_end(u32 now)
 	}
 	lag.in_match = 0;
 	lag.game_end_ticks = now;
+#if SLIPPI_LAG_CSV
 	lag.csv_pending_main = (lag.record_count > 0) ? 1 : 0;
+#else
+	lag.csv_pending_main = 0;
+#endif
 }
 
 /* Records one completed POST_FRAME (payload bytes 0..3 = BE frame counter;
@@ -302,19 +315,21 @@ static void lag_record_post_frame(s32 frame, u32 now)
 
 	if (!lag.has_prev_frame)
 	{
-		SlippiLagFrame *entries = (SlippiLagFrame *)SLIPPI_LAG_BUF_ADDR;
 		lag.game_start_ticks = now;
 		lag.prev_frame_ticks = now;
 		lag.first_frame = frame;
 		lag.last_frame = frame;
 		lag.has_prev_frame = 1;
 
+#if SLIPPI_LAG_CSV
+		SlippiLagFrame *entries = (SlippiLagFrame *)SLIPPI_LAG_BUF_ADDR;
 		entries[0].frame = frame;
 		entries[0].dt_us = 0;
 		entries[0].loop_and_flags = 0;
 		entries[0].comp_us_10 = 0;
 		entries[0].send_us_10 = 0;
 		lag.record_count = 1;
+#endif
 
 		lag.cur_frame_max_loop_ticks = 0;
 		lag.cur_frame_flags = 0;
@@ -337,9 +352,12 @@ static void lag_record_post_frame(s32 frame, u32 now)
 	u32 loop_us = lag_ticks_to_us(lag.cur_frame_max_loop_ticks);
 	lag.cur_frame_max_loop_ticks = 0;
 
+#if SLIPPI_LAG_CSV
 	u32 flags = lag.cur_frame_flags;
+#endif
 	lag.cur_frame_flags = 0;
 
+#if SLIPPI_LAG_CSV
 	u32 comp_seq_now = lag.comp_seq;
 	u32 send_seq_now = lag.send_seq;
 	u32 usb_seq_now = lag.usb_seq;
@@ -361,6 +379,7 @@ static void lag_record_post_frame(s32 frame, u32 now)
 	lag.prev_comp_seq = comp_seq_now;
 	lag.prev_send_seq = send_seq_now;
 	lag.prev_usb_seq = usb_seq_now;
+#endif
 
 	lag.summary.frames++;
 	if (dt_us >= 20000u)
@@ -379,6 +398,7 @@ static void lag_record_post_frame(s32 frame, u32 now)
 	if (loop_us >= 10000u)
 		lag.summary.loop_over_10ms++;
 
+#if SLIPPI_LAG_CSV
 	if (lag.record_count < SLIPPI_LAG_MAX_FRAMES)
 	{
 		SlippiLagFrame *entry = &((SlippiLagFrame *)SLIPPI_LAG_BUF_ADDR)[lag.record_count++];
@@ -393,6 +413,7 @@ static void lag_record_post_frame(s32 frame, u32 now)
 	{
 		lag.summary.truncated = 1;
 	}
+#endif
 }
 
 void SlippiLagOnExiWrite(const u8 *buf, u32 len)
@@ -515,6 +536,8 @@ const SlippiLagSummary* SlippiLagGetSummary(void)
 {
 	return &lag.summary;
 }
+
+#if SLIPPI_LAG_CSV
 
 static int flush_csv_buf(FIL *fp, char *buf, u32 *pos)
 {
@@ -701,5 +724,23 @@ void SlippiLagWriteCsvMainDrive(void)
 {
 	write_csv_to_drive(false);
 }
+
+#else
+
+int SlippiLagWriteCsvSecondary(void)
+{
+	return 0;
+}
+
+bool SlippiLagNeedsMainDriveWrite(void)
+{
+	return false;
+}
+
+void SlippiLagWriteCsvMainDrive(void)
+{
+}
+
+#endif
 
 #endif
