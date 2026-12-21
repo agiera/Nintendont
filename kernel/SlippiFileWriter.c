@@ -24,10 +24,13 @@ extern char *strrchr(const char *s, int c);
 #define FTP_CATCHUP_CYCLE_TIME_MS 1
 #define THREAD_ERROR_TIME_MS 2000
 #define LED_FLASH_TIME_MS 1000
-#define FTP_SPOOL_SEND_LIMIT 10000
-#define FTP_INGAME_START_BUDGET_MS 5000
+#define FTP_SPOOL_SEND_LIMIT 16384
+#define FTP_IDLE_SPOOL_SEND_LIMIT 65536
+#define FTP_SPOOL_READ_BUF_SIZE 8192
+#define FTP_SPOOL_SEND_SLICE 1240
+#define FTP_INGAME_START_BUDGET_MS 10000
 #define FTP_INGAME_SEND_YIELD_MS   1500
-#define FTP_INGAME_SEND_ABORT_MS   3000
+#define FTP_INGAME_SEND_ABORT_MS   8000
 #define SLIPPI_SLPZ_DIR "/slpz"
 #define SLIPPI_FTPQ_DIR "/ftpq"
 #define USB_SYNC_INTERVAL_MS 5000
@@ -400,11 +403,12 @@ static int copyString(char *destination, u32 capacity, const char *source)
 
 static int sendSlpzFileAvailable(FIL *file, u32 *sentOffset, u32 byteLimit, u32 yieldBudgetMs, bool abortOnGameStart)
 {
-	static u8 buffer[2048] ALIGNED(32);
+	static u8 buffer[FTP_SPOOL_READ_BUF_SIZE] ALIGNED(32);
 	FSIZE_t restorePos = f_tell(file);
 	FSIZE_t fileSize = f_size(file);
 	UINT readBytes = 0;
 	int sendFailed = 0;
+	bool yielded = false;
 	u32 bytesSent = 0;
 	u32 passStart = read32(HW_TIMER);
 
@@ -413,7 +417,7 @@ static int sendSlpzFileAvailable(FIL *file, u32 *sentOffset, u32 byteLimit, u32 
 	if (f_lseek(file, *sentOffset) != FR_OK)
 		return -1;
 
-	while (*sentOffset < fileSize && bytesSent < byteLimit)
+	while (*sentOffset < fileSize && bytesSent < byteLimit && !sendFailed && !yielded)
 	{
 		if (abortOnGameStart && gameState.inGame)
 		{
@@ -423,6 +427,7 @@ static int sendSlpzFileAvailable(FIL *file, u32 *sentOffset, u32 byteLimit, u32 
 		if (yieldBudgetMs > 0 && bytesSent > 0 &&
 		    TicksToMs(read32(HW_TIMER) - passStart) >= yieldBudgetMs)
 		{
+			yielded = true;
 			break;
 		}
 		u32 remaining = fileSize - *sentOffset;
@@ -435,13 +440,32 @@ static int sendSlpzFileAvailable(FIL *file, u32 *sentOffset, u32 byteLimit, u32 
 			sendFailed = 1;
 			break;
 		}
-		if (slippi_ftp_stream_encoded_data(buffer, readBytes) != SLIPPI_FTP_SUCCESS)
+		u32 pos = 0;
+		while (pos < readBytes)
 		{
-			sendFailed = 1;
-			break;
+			if (abortOnGameStart && gameState.inGame)
+			{
+				sendFailed = 1;
+				break;
+			}
+			if (yieldBudgetMs > 0 && bytesSent > 0 &&
+			    TicksToMs(read32(HW_TIMER) - passStart) >= yieldBudgetMs)
+			{
+				yielded = true;
+				break;
+			}
+			u32 slice = readBytes - pos;
+			if (slice > FTP_SPOOL_SEND_SLICE)
+				slice = FTP_SPOOL_SEND_SLICE;
+			if (slippi_ftp_stream_encoded_data(buffer + pos, slice) != SLIPPI_FTP_SUCCESS)
+			{
+				sendFailed = 1;
+				break;
+			}
+			pos += slice;
+			*sentOffset += slice;
+			bytesSent += slice;
 		}
-		*sentOffset += readBytes;
-		bytesSent += readBytes;
 	}
 
 	FRESULT restoreResult = f_lseek(file, restorePos);
@@ -1326,7 +1350,7 @@ static u32 SlippiHandlerThread(void *arg)
 				writerDiag.stage = 52;
 				slippi_ftp_set_spooled_deadline(0, 0, true);
 				int sendResult = sendSlpzFileAvailable(
-					&backlogFile, &backlogSentOffset, FTP_SPOOL_SEND_LIMIT, 0, true);
+					&backlogFile, &backlogSentOffset, FTP_IDLE_SPOOL_SEND_LIMIT, 0, true);
 				slippi_ftp_clear_spooled_deadline();
 				if (sendResult < 0)
 				{

@@ -178,7 +178,7 @@ static void ftp_wait_socket(s32 sock, u32 events, u32 max_wait_ms, bool *fast_wa
 		// Guard against a tight spin if IOS reports POLLOUT with < remaining space
 		// in SO_SNDBUF or POLLERR/POLLHUP while the next call still returns -6.
 		if (fast_wake && *fast_wake)
-			mdelay(25);
+			mdelay(50);
 		if (fast_wake)
 			*fast_wake = true;
 	} else if (fast_wake) {
@@ -1149,7 +1149,7 @@ static int transfer_exact(int socket, char *buf, int length, int is_send) {
 	// resumable sends a short window, then let the next low-backlog pass retry.
 	const int retry_delay_ms = 50;
 	const u32 retry_timeout_ms =
-		(stream_upload.spooled && socket == stream_upload.data_socket) ? 5000 : 30000;
+		(stream_upload.spooled && socket == stream_upload.data_socket && gameState.inGame) ? 8000 : 30000;
 	bool fast_wake = false;
 
 	while (remaining > 0) {
