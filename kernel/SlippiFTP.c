@@ -152,6 +152,40 @@ static int ftp_set_nonblocking(s32 descriptor) {
 	return IOS_Ioctl(top_fd, IOCTL_SO_FCNTL, params, 12, NULL, 0);
 }
 
+#define FTP_POLL_SLICE_MS 200
+
+// Sleep inside IOS /dev/net/ip/top until the socket becomes ready rather than
+// hammering IOCTLV_SO_SENDTO/RECVFROM every 10 ms. Bounded to FTP_POLL_SLICE_MS
+// so callers keep checking deadlines and game-start preemption.
+static void ftp_wait_socket(s32 sock, u32 events, u32 max_wait_ms, bool *fast_wake) {
+	extern s32 top_fd;
+	struct pollsd pfd;
+	u32 wait_ms = max_wait_ms > FTP_POLL_SLICE_MS ? FTP_POLL_SLICE_MS : max_wait_ms;
+	if (wait_ms == 0)
+		return;
+	pfd.socket = sock;
+	pfd.events = events;
+	pfd.revents = 0;
+	u32 start = read32(HW_TIMER);
+	s32 res = poll(top_fd, &pfd, 1, (s32)wait_ms);
+	if (res < 0) {
+		if (fast_wake)
+			*fast_wake = false;
+		mdelay(wait_ms < 50 ? (int)wait_ms : 50);
+		return;
+	}
+	if (res > 0 && elapsed_ms(start) < 5) {
+		// Guard against a tight spin if IOS reports POLLOUT with < remaining space
+		// in SO_SNDBUF or POLLERR/POLLHUP while the next call still returns -6.
+		if (fast_wake && *fast_wake)
+			mdelay(25);
+		if (fast_wake)
+			*fast_wake = true;
+	} else if (fast_wake) {
+		*fast_wake = false;
+	}
+}
+
 static s32 ftp_connect_socket(s32 descriptor, struct sockaddr* address) {
 	extern s32 top_fd;
 	s32 rc = ftp_set_nonblocking(descriptor);
@@ -162,6 +196,7 @@ static s32 ftp_connect_socket(s32 descriptor, struct sockaddr* address) {
 	}
 	u32 start = read32(HW_TIMER);
 	s32 last_err = -1;
+	bool fast_wake = false;
 	while (elapsed_ms(start) < FTP_CONNECT_TIMEOUT_MS) {
 		if (diagnostic_expired() || spooled_pass_expired())
 			break;
@@ -171,7 +206,9 @@ static s32 ftp_connect_socket(s32 descriptor, struct sockaddr* address) {
 		last_err = result;
 		if (result != -26 && result != -7 && result != -6)
 			break;
-		mdelay(10);
+		u32 elapsed = elapsed_ms(start);
+		if (elapsed < FTP_CONNECT_TIMEOUT_MS)
+			ftp_wait_socket(descriptor, POLLOUT, FTP_CONNECT_TIMEOUT_MS - elapsed, &fast_wake);
 	}
 	if (diagnostic_upload)
 		diagnostics.diag_connect_err = last_err;
@@ -184,6 +221,7 @@ static void ftp_finish_nonblocking_socket(s32 data_socket, u32 timeout_ms, bool 
 	STACK_ALIGN(u32, params, 2, 32);
 	STACK_ALIGN(u8, scratch, 32, 32);
 	u32 start = read32(HW_TIMER);
+	bool fast_wake = false;
 	params[0] = data_socket;
 	params[1] = 1; // SHUT_WR
 	if (IOS_Ioctl(top_fd, IOCTL_SO_SHUTDOWN, params, 8, NULL, 0) < 0)
@@ -196,7 +234,13 @@ static void ftp_finish_nonblocking_socket(s32 data_socket, u32 timeout_ms, bool 
 		s32 result = recvfrom(top_fd, data_socket, scratch, 32, 0);
 		if (result == 0 || (result < 0 && result != -6)) // -6 is IOS EAGAIN.
 			return;
-		mdelay(10);
+		if (result < 0) {
+			u32 elapsed = elapsed_ms(start);
+			if (elapsed < timeout_ms)
+				ftp_wait_socket(data_socket, POLLIN, timeout_ms - elapsed, &fast_wake);
+		} else {
+			fast_wake = false;
+		}
 	}
 }
 static slippi_ftp_client_t stream_client;
@@ -994,6 +1038,7 @@ static int slippi_ftp_read_response(slippi_ftp_client_t* client) {
 	int consecutive_failures = 0;
 	const int max_consecutive_failures = 10;
 	u32 start_timer = read32(HW_TIMER);
+	bool fast_wake = false;
 	STACK_ALIGN(char, ch_buf, 32, 32);
 	
 	dbgprintf("FTP: Starting to read response...\r\n");
@@ -1014,7 +1059,9 @@ static int slippi_ftp_read_response(slippi_ftp_client_t* client) {
 				client->connected = 0;
 				return SLIPPI_FTP_CONNECT_FAIL;
 			} else if (bytes_read == -6) { // -6 is IOS EAGAIN.
-				mdelay(10);
+				u32 elapsed = elapsed_ms(start_timer);
+				if (elapsed < FTP_RESPONSE_TIMEOUT_MS)
+					ftp_wait_socket(client->socket, POLLIN, FTP_RESPONSE_TIMEOUT_MS - elapsed, &fast_wake);
 				continue;
 			} else {
 				consecutive_failures++;
@@ -1024,11 +1071,13 @@ static int slippi_ftp_read_response(slippi_ftp_client_t* client) {
 					client->connected = 0;
 					return SLIPPI_FTP_CONNECT_FAIL;
 				}
+				fast_wake = false;
 				mdelay(10);
 				continue;
 			}
 		}
 		consecutive_failures = 0; // Reset on successful read
+		fast_wake = false;
 		char ch = ch_buf[0];
 		
 		if (ch == '\n') {
@@ -1101,6 +1150,7 @@ static int transfer_exact(int socket, char *buf, int length, int is_send) {
 	const int retry_delay_ms = 50;
 	const u32 retry_timeout_ms =
 		(stream_upload.spooled && socket == stream_upload.data_socket) ? 5000 : 30000;
+	bool fast_wake = false;
 
 	while (remaining > 0) {
 		if (diagnostic_expired() || spooled_pass_expired())
@@ -1112,6 +1162,7 @@ static int transfer_exact(int socket, char *buf, int length, int is_send) {
 		}
 
 		if (bytes_transferred > 0) {
+			fast_wake = false;
 			if (!diagnostic_upload && socket == stream_upload.data_socket) {
 				diagnostics.bytes_sent += bytes_transferred;
 				u32 stalled_ms = elapsed_ms(progress_timer);
@@ -1151,7 +1202,14 @@ static int transfer_exact(int socket, char *buf, int length, int is_send) {
 				result = -1;
 				break;
 			}
-			mdelay(bytes_transferred == -6 ? 10 : retry_delay_ms);
+			if (bytes_transferred == -6) {
+				u32 elapsed = elapsed_ms(progress_timer);
+				if (elapsed < retry_timeout_ms)
+					ftp_wait_socket(socket, is_send ? POLLOUT : POLLIN, retry_timeout_ms - elapsed, &fast_wake);
+			} else {
+				fast_wake = false;
+				mdelay(retry_delay_ms);
+			}
 		}
 	}
 
