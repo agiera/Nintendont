@@ -24,15 +24,16 @@ Live results ledger tracking hardware execution of [VERIFICATION_PLAN.md](./VERI
 | `05d38ee` | Added `devices[1]->fs_type != 0` mount check (`d72731f`), `SlippiWriterDiag` CSV breadcrumbs, and `lag.flushing` race guard (`05d38ee`) |
 | `38ce037` | Split `.ftpq` → `/ftpq` (`261bee5`) and lag CSVs → `/lag` (`108b29d`); exposed FatFs `_FS_TINY` sector thrashing on unbuffered dual writes |
 | `9b2e9be` | Added 32-byte-aligned `16 KB` `.slp` + `8 KB` `.slpz` write buffers, `2048 B` aligned spool read buffer, `5 s` `f_sync`, `1 ms` disk catch-up (`b3e118a`), and `0x12F50000` `code`/`data` split (`9b2e9be`) |
-| **`1343ed2`** *(current)* | Added `usbDiskFull` detection with short-write guards, skipped 0-byte USB files when full, skipped `SlippiLagWriteCsvSecondary()` when full, and fell back immediately to direct live FTP streaming (`1343ed2`) |
+| `1343ed2` | Added `usbDiskFull` detection with short-write guards, skipped 0-byte USB files when full, skipped `SlippiLagWriteCsvSecondary()` when full, and fell back immediately to direct live FTP streaming (`1343ed2`) |
+| **`5d10ae3`** *(current)* | Fixed Wii IOS `SO_POLL` event flags in `kernel/net.h` (`POLLOUT=0x0008`, `POLLERR=0x0020`, etc.) and replaced `10 ms` `EAGAIN` `sendto()`/`recvfrom()`/`connect()` IPC polling with `IOCTL_SO_POLL` (`ftp_wait_socket()`) in `kernel/SlippiFTP.c` |
 
-#### Current `1343ed2` Sign-Off DOLs (`lag-test-dols/verify-1343ed2/`)
+#### Current `5d10ae3` Sign-Off DOLs (`lag-test-dols/verify-5d10ae3/`)
 
 | Mode | File | MD5 | `code` (`.text` / `320 KB`) | `data` (`.rodata+.data+.bss` / `576 KB`) |
 |---|---|---|---:|---:|
-| `0` (prod) | `boot_mode_0_prod_1343ed2.dol` | `cbfe3cd5a63c5ab89c5b28f01f9babf2` | `295,508` (`32,172` free) | `538,116` (`51,708` free) |
-| `1` (`LAG-CMP`) | `boot_mode_1_lag_cmp_1343ed2.dol` | `9390d67bdb23c43c7b3a1386e359719f` | `299,876` (`27,804` free) | `540,036` (`49,788` free) |
-| `3` (`LAG-CTL`) | `boot_mode_3_lag_ctl_1343ed2.dol` | `2c578f8e7c6d1fb7502eb1b555129b1d` | `256,548` (`71,132` free) | `439,844` (`149,980` free) |
+| `0` (prod) | `boot_mode_0_prod_5d10ae3.dol` | `0ef6f17b4b632e5242366b8fffb300eb` | `297,076` (`30,604` free) | `538,116` (`51,708` free) |
+| `1` (`LAG-CMP`) | `boot_mode_1_lag_cmp_5d10ae3.dol` | `de9ad34d97fe04de539f7b094b9cda13` | `301,444` (`26,236` free) | `540,036` (`49,788` free) |
+| `3` (`LAG-CTL`) | `boot_mode_3_lag_ctl_5d10ae3.dol` | `f7aca99e143782842f632326925e1f58` | `256,548` (`71,132` free) | `439,844` (`149,980` free) |
 
 ---
 
@@ -46,15 +47,15 @@ Live results ledger tracking hardware execution of [VERIFICATION_PLAN.md](./VERI
 | **Suite 1** | **T1.4** — Reverse Drive Mapping (`UseUSB=1`) | G1, G2 | PENDING | — | `usb:` ISO, `sd:` replays, 5-min match |
 | **Suite 2** | **T2.1** — Slow-Loris + `.meta.json` Blackhole | G1, G2 | **PASS** | `9b2e9be` | `T2.1a` (`185220`, `403 KB` backlog) & `T2.1b` (`201355`, `1,045 KB` backlog), `cancel=0`, `loop_over_5ms=0`, valid `.slp` on USB |
 | **Suite 2** | **T2.2** — Sub-Timeout Trickle Torture | G1, G2 | **PASS** | `9b2e9be` | `201754` (`1,563 KB` < `1,573 KB` 50% gate across `5,071` stalls), `cancel=0`, `loop_over_5ms=0`, exact SHA-256 (`06a290b6`) |
-| **Suite 2** | **T2.3** — Disk-Full Cliff | G1, G2 | **PASS** | `9b2e9be` / `1343ed2` | `600 MB` FAT32 (`4 KB` clusters, `15 MiB → 0 B`); Match 1 exact (`b470f4d6`), `1343ed2` immediate direct-FTP fallback (`699,669 B`, `max_loop=763 µs`, `0` `>25 ms`) |
-| **Suite 3** | **T3.1** — Offline `Salty Runback` Blitz | G2, G3 | PENDING *(next)* | `1343ed2` | 5 × 1-min rapid rematch offline |
-| **Suite 3** | **T3.2** — 1 s Post-`"GAME!"` Power-Cut / Yank | G2 | PENDING *(next)* | `1343ed2` | Blackhole `226` ACK |
-| **Suite 3** | **T3.3** — Live USB Unplug → Mid-Match Insert | G2, G3 | PENDING *(next)* | `1343ed2` | Verify contiguous FTP stream on Match 2 |
-| **Suite 4** | **T4.1** — 20-Match Chaos & Reboot Soak | G3 | PENDING | `1343ed2` | 10 offline + reboot + 10 drops + drain |
-| **Suite 4** | **T4.2** — Lost `226` ACK Idempotency | G3 | PENDING | `1343ed2` | Proxy mode `--upstream 127.0.0.1:2121` |
-| **Suite 4** | **T4.3** — Poison-Pill `.ftpq` Isolation | G3 | PENDING | `1343ed2` | `scripts/verify_replays.py seed-poison` |
-| **Suite 4** | **T4.4** — Dead CR2032 RTC Reset | G3 | PENDING | `1343ed2` | Requires coin-cell pull |
-| **Suite 5** | Production Smoke (`SLIPPI_LAG_MODE=0`) | G1–G3 | PENDING | `1343ed2` | `boot_mode_0_prod_1343ed2.dol` |
+| **Suite 2** | **T2.3** — Disk-Full Cliff | G1, G2 | **PASS** | `9b2e9be` / `1343ed2` / **`5d10ae3`** | `600 MB` FAT32 (`4 KB` clusters, `15 MiB → 0 B`); Match 1 exact (`b470f4d6`), `5d10ae3` clean full-match live FTP fallback (`224051` `10.58 MB` + `224342` `10.37 MB`, `cancel=0`, `48` stalls, `192 KB` backlog, `+2.0/min` `retransmitted_anyway`) |
+| **Suite 3** | **T3.1** — Offline `Salty Runback` Blitz | G2, G3 | PENDING *(next)* | `5d10ae3` | 5 × 1-min rapid rematch offline |
+| **Suite 3** | **T3.2** — 1 s Post-`"GAME!"` Power-Cut / Yank | G2 | PENDING *(next)* | `5d10ae3` | Blackhole `226` ACK |
+| **Suite 3** | **T3.3** — Live USB Unplug → Mid-Match Insert | G2, G3 | PENDING *(next)* | `5d10ae3` | Verify contiguous FTP stream on Match 2 |
+| **Suite 4** | **T4.1** — 20-Match Chaos & Reboot Soak | G3 | PENDING | `5d10ae3` | 10 offline + reboot + 10 drops + drain |
+| **Suite 4** | **T4.2** — Lost `226` ACK Idempotency | G3 | PENDING | `5d10ae3` | Proxy mode `--upstream 127.0.0.1:2121` |
+| **Suite 4** | **T4.3** — Poison-Pill `.ftpq` Isolation | G3 | PENDING | `5d10ae3` | `scripts/verify_replays.py seed-poison` |
+| **Suite 4** | **T4.4** — Dead CR2032 RTC Reset | G3 | PENDING | `5d10ae3` | Requires coin-cell pull |
+| **Suite 5** | Production Smoke (`SLIPPI_LAG_MODE=0`) | G1–G3 | PENDING | `5d10ae3` | `boot_mode_0_prod_5d10ae3.dol` |
 
 ---
 
@@ -136,8 +137,25 @@ Live results ledger tracking hardware execution of [VERIFICATION_PLAN.md](./VERI
 | `205804` | `9b2e9be` | Hit `0 B` mid-match | 7,324 | `6 / 0` | `559 µs` (`0`) | `1,293 KB` | `7,977 ms` | — | `0` | Graceful stop; `.ftpq` unlinked; `.diag.json` v3 reported `slp_ok=0, spool_ok=0, pending_ftpq_count=0` |
 | `210045` | `9b2e9be` | Started `0 B` | — | — | — | — | — | `0` | — | Exposed 0-byte `FA_CREATE_ALWAYS` gap (`FR_OK` at `0 B` free) — fixed in **`1343ed2`** |
 | **`203418`** | **`1343ed2`** | **Booted `0 B`** | **7,324** | **`8 / 0`** | **`763 µs` (`0`)** | **`3,491,509 B`** | — | **`699,669`** | **`3`** *(Wi-Fi stall)* | **PASS (fix verified):** `writer_stage=30`, `ftp_start=0`, immediate fallback to direct live FTP (`tcp_mss=1240/536/1240`, `tcp_raises=1`, `tcp_raise_res=0`). Hit a `16.6 s` Wi-Fi stall (`4,124` stalls), cleanly cancelling with zero gameplay impact because no disk spool existed. |
+| `215552` | `5d10ae3` | *(USB unplugged)* | 5,691 | `6 / 0` | `755 µs` (`0`) | `500 KB` | — | `1,600,160` | `0` | **PASS:** Direct live FTP (`6.73 MB` raw, `67 KB/s`, `130` stalls, `max_stall=3.88 s`, server `37040c66`) |
+| `215826` | `5d10ae3` | Filled to `4.0 KB` | 14,769 | `12 / 0` | `556 µs` (`0`) | `2,478 KB` | `7,933 ms` | `1,295,288` | `0` | **PASS:** Graceful disk-full stop mid-match; `.ftpq` unlinked; `.diag.json` v3 `slp_ok=0, spool_ok=0, pending_ftpq_count=0` |
+| **`224051`** | **`5d10ae3`** | **100% full (`4.0 KB`)** | **9,594** | **`10 / 1`** *(34.3 ms)* | **`587 µs` (`0`)** | **`964 KB`** | — | **`2,485,468`** | **`0`** | **PASS:** Direct live FTP (`10.58 MB` raw, `64 KB/s`, `186` stalls, `max_stall=4.03 s`, server `aafebfac`, zero 0-byte USB files) |
+| **`224342`** | **`5d10ae3`** | **100% full (`4.0 KB`)** | **9,732** | **`10 / 0`** | **`2,468 µs` (`0`)** | **`192 KB`** | — | **`2,437,762`** | **`0`** | **PASS:** Direct live FTP + `.meta.json` (`10.37 MB` raw, `62 KB/s`, **`48` stalls**, `max_stall=2.48 s`, **`+2.0/min` `retransmitted_anyway`**, server `a0bdcaf5`) |
 
-- **Fix Confirmed (`1343ed2`):** When the drive is full, `SlippiFileWriter.c` sets `usbDiskFull`, skips 0-byte USB files and `SlippiLagWriteCsvSecondary()`, sets `diagnostic->usb_ready = 0`, and falls back immediately to direct live FTP streaming on Match 1.
+- **Fix Confirmed (`1343ed2` + `5d10ae3`):** When the drive is full, `SlippiFileWriter.c` sets `usbDiskFull`, skips 0-byte USB files and `SlippiLagWriteCsvSecondary()`, sets `diagnostic->usb_ready = 0`, and falls back immediately to direct live FTP streaming on Match 1 — and with `5d10ae3` (`IOCTL_SO_POLL`), both consecutive 100%-full matches delivered full `10.4–10.6 MB` replays with `cancel=0`, `loop_over_5ms=0`, and zero 0-byte files on USB.
+
+### Wi-Fi Stall Root Cause & `5d10ae3` `IOCTL_SO_POLL` Fix
+
+A/B packet captures on `tailscale0` and `GL-AX1800 br-lan` proved Tailscale, Docker NAT, and checksums were clean (`2.4 ms` RTT, `0` bad checksums), while the `O_NONBLOCK` `10 ms` `EAGAIN` `sendto()` polling introduced in `dc3a0a5`/`f4c961e` (`100` IPC cycles/sec into `/dev/net/ip/top` when IOS58's `4 KB` `SO_SNDBUF` filled) disrupted IOS58 RX ACK processing — compounded by POSIX `POLL*` bitmasks in `kernel/net.h` (`POLLOUT=0x0004` vs Wii IOS `0x0008`).
+
+| Build | Match | Socket Wait | Bytes | `stalls` (`-6`) | `max_stall_ms` | `max_backlog` | `retransmitted_anyway` / min |
+|---|---|---|---:|---:|---:|---:|---:|
+| `1cb712a` (`a7703e1`) | `213457` (80.5 s) | Blocking (`0x78`) | `1.07 MB` | `0` *(uncounted)* | `1,686 ms` | `191 KB` | **`+2.2 / min`** |
+| `c4a753e` | `214409` (179.8 s) | `O_NONBLOCK` `10 ms` poll | `2.71 MB` | `3,938` | `3,872 ms` | `1,059 KB` | `+23.0 / min` |
+| `1343ed2` | `203418` / `205232` | `O_NONBLOCK` `10 ms` poll | `0.70` / `3.78 MB` | `4,124` / `4,840` | `16,634` / `5,036 ms` | `3,491` / `658 KB` | `+17.2 – +41.2 / min` |
+| **`5d10ae3`** | **`224342`** (161.2 s) | **`IOCTL_SO_POLL`** | **`2.44 MB`** | **`48`** | **`2,478 ms`** | **`192 KB`** | **`+2.0 / min`** |
+
+- `GL-AX1800 wlan0` (`51%` channel 6 busy): average TX airtime per ACK dropped from `1.13 ms/pkt` (`1343ed2`) to **`0.66 ms/pkt`** (`5d10ae3`), and `stalls` dropped **~85–100×** (`4,840 → 48`).
 - **Suite 2 Result:** **T2.1 PASS, T2.2 PASS, T2.3 PASS**. **16 / 16** completed dual-spool replays through Suite 1 and Suite 2 have exact SHA-256 parity between USB `/Slippi/*.slp` and the FTP server.
 
 ## Suite 3 — Match Boundaries, Rapid Restart, Hotplug & Power-Cut Safety *(Pending)*
@@ -150,4 +168,4 @@ Live results ledger tracking hardware execution of [VERIFICATION_PLAN.md](./VERI
 
 ## Suite 5 — Production Build Smoke (`SLIPPI_LAG_MODE=0`) *(Pending)*
 
-*(Results to be appended after 1-hour tournament simulation on `boot_mode_0_prod_1343ed2.dol`.)*
+*(Results to be appended after 1-hour tournament simulation on `boot_mode_0_prod_5d10ae3.dol`.)*
