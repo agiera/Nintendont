@@ -158,9 +158,45 @@ A/B packet captures on `tailscale0` and `GL-AX1800 br-lan` proved Tailscale, Doc
 - `GL-AX1800 wlan0` (`51%` channel 6 busy): average TX airtime per ACK dropped from `1.13 ms/pkt` (`1343ed2`) to **`0.66 ms/pkt`** (`5d10ae3`), and `stalls` dropped **~85–100×** (`4,840 → 48`).
 - **Suite 2 Result:** **T2.1 PASS, T2.2 PASS, T2.3 PASS**. **16 / 16** completed dual-spool replays through Suite 1 and Suite 2 have exact SHA-256 parity between USB `/Slippi/*.slp` and the FTP server.
 
-## Suite 3 — Match Boundaries, Rapid Restart, Hotplug & Power-Cut Safety *(Pending)*
+## Suite 3 — Match Boundaries, Rapid Restart, Hotplug & Power-Cut Safety
 
-*(Results to be appended after `T3.1`, `T3.2`, and `T3.3`.)*
+All Suite 3 tests ran on **`5d10ae3`** (`boot_mode_1_lag_cmp_5d10ae3.dol`, `WII 15`, `USB 3.0 FD` at `/run/media/agiera/5054-DB8E`).
+
+### T3.1 — Offline `Salty Runback` Blitz: **PASS**
+
+All 5 matches recorded cleanly on USB while `PASS` was blackholed (`ftp_start=-3/-2/-3`, `ftp_bytes=0`, `0` `SLP_READ_OVERFLOW`, `loop_over_5ms=0`). When `slippi-replay-hosting-server-ftp-1` came back up at `00:48:21Z`, all 5 queued replays drained **strictly newest-first** (`230328 → 230212 → 222313 → 222158 → 222042`), unlinking all 5 `.ftpq` markers with **5 / 5 exact SHA-256 byte-parity** between `USB:/Slippi/*.slp` and decompressed server `uploads-view-archive/*.slp.gz`.
+
+- **Mid-drain resume observed (bonus):** `222313` disconnected mid-transfer at `572,288 B` (`22.7 s`) and seamlessly resumed via `SIZE`/`REST` for the remaining `487,853 B` (`29.3 s` data / `30.8 s` total, `145 KB/s` raw), yielding exact SHA-256 parity (`4a44bf3e44db`).
+
+| Match (UTC Stem) | Drain Order | `.slp` Bytes (`raw_len`) | `footer_ok` / `lastFrame` | `.slpz` Bytes | `max_backlog` | `max_loop_us` | Drain (`s` / `KB/s` raw) | SHA-256 (USB == Server) |
+|---|---:|---:|---|---:|---:|---:|---|---|
+| `222042` | #5 | `4,104,116` (`4,103,830`) | `True` / `3600` | `965,512` | `440 KB` | `749 µs` | `40.5 s` / `99 KB/s` | `ba0ac5fa34b8` |
+| `222158` *(FoD `s2`)* | #4 | `4,305,583` (`4,305,297`) | `True` / `3600` | `1,016,899` | `412 KB` | `892 µs` | `49.4 s` / `85 KB/s` | `b24ce2420fd0` |
+| `222313` | #3 | `4,562,654` (`4,562,368`) | `True` / `3600` | `1,060,141` | `398 KB` | `2,613 µs` | `572,288 B` + resumed `487,853 B` (`30.8 s` / `145 KB/s`) | `4a44bf3e44db` |
+| `230212` | #2 | `4,430,822` (`4,430,536`) | `True` / `3600` | `1,058,283` | `400 KB` | `550 µs` | `42.7 s` / `101 KB/s` | `fd2e2cf7839f` |
+| `230328` | #1 | `4,031,930` (`4,031,644`) | `True` / `3600` | `970,562` | `910 KB` | `791 µs` | `43.0 s` / `92 KB/s` | `02a5eb41d725` |
+
+### T3.2 — Post-`"GAME!"` Power-Cut / USB-Yank Window (`226` Blackhole): **PASS**
+
+Both 2:00 runs transmitted 100% of `.slpz` bytes and were interrupted inside `writer_stage=72` (`ftp_footer=0`, `ftp_finish=1`, waiting on `226`). Both produced 100% closed, structurally valid `/Slippi/*.slp` files, finalized `/slpz/*.slpz` streams (`0000ffff0300` trailer), and `complete=1` `.ftpq` markers — proving **P0-3** on hardware.
+
+| Match (UTC Stem) | `.slp` Bytes (`raw_len`) | `footer_ok` / `lastFrame` | Footer / SHA-256 | `.slpz` Bytes | `.ftpq` State | `max_loop_us` / `loop_over_5ms` | `max_backlog` |
+|---|---:|---|---|---:|---|---|---:|
+| `231056` | `7,948,294` (`7,948,008`) | `True` / `7200` | `271 B` GCC meta / `6b5fc504` | `1,909,502` | `offset=1,909,502, complete=1, attempts=0` | `694 µs` / `0` | `502 KB` |
+| `20261221T010640` *(SD CSV `010629`)* | `8,488,660` (`8,488,374`) | `True` / `7200` | `271 B` GCC meta / `dd9cbc17` | `1,987,078` | `offset=1,987,078, complete=1, attempts=0` | `564 µs` / `0` | `979 KB` |
+
+### T3.3 — Live USB Hot-Unplug → Mid-Match Hot-Insert → Re-Spool: **PASS** *(telemetry/local verified; server-side `.slp` decode of Match 2 pending live-server run)*
+
+- **Match 1 (`223940`, USB unplugged ~frame 600):** Clean unmount (`usb_ins=0, usb_mnt=0, usb_fs=0`), zero crash/hang, `frames=7323`, `over_20ms=7`, `over_25ms=0`, `max_loop_us=752 µs`, `loop_over_5ms=0`. Expected interrupted USB remnants: `0 B` `.slp`, `8,192 B` `.slpz`, and `complete=0` `.ftpq` (safely ignored by `findNewestFtpQueue()`).
+- **Match 2 (`224157`, started unplugged → USB hot-inserted ~frame 600):** `usb_ins=1, usb_mnt=1, usb_fs=3` confirmed mid-match mount with **zero partial `.slp`/`.slpz` written to USB** (proves **P0-5**). Live FTP streamed `1,816,042 B` (`ftp_start=0, ftp_cancel=0, ftp_footer=0`, `stalls=187`, `max_backlog=876 KB`, `max_loop_us=729 µs`, `loop_over_5ms=0`). Because `slippi-replay-hosting-server` was stopped and standalone `ftp_fault_proxy.py` discarded data in memory, byte-level server decompression of Match 2 around frame 600 was not recorded and can optionally be confirmed in a single 2-minute live-server run.
+- **Match 3 (`224414`, automatic resumption of Hybrid Dual-Spool Mode):** Cleanly resumed dual-spooling with `9,125,195 B` `.slp` (`raw_len=9,125,063`, `footer_ok=True`, `lastFrame=7200`, `sha256=a23d3122`), `2,331,585 B` finalized `.slpz`, and `complete=1` `.ftpq` (`offset=1,108,976`, ready to resume/drain when `ftp-1` is restarted).
+
+### Suite 3 Observations (Non-Blocking)
+
+1. **Abandoned `complete=0` `.ftpq` marker:** A mid-match physical USB yank leaves a `complete=0` `.ftpq` file (`223940.ftpq`). It is safely skipped by `findNewestFtpQueue()` and never blocks draining or increments `pending_ftpq_count`, though it remains on disk until deleted (optional idle cleanup in `SlippiFileWriter.c` can be considered before final Suite 5 sign-off).
+2. **`SLIPPI_LAG_MODE=1`-only `lag.flushing` quirk:** In `kernel/SlippiLag.c:255`, starting Match 3 (`224414`) while `lag.flushing == 1` skipped `lag_match_reset()`, causing `SlippiLagWriteCsvSecondary()` at Match 3 end to reuse `224157`'s filename/frame buffer with Match 3's FTP header (`SLIPPI_LAG_MODE=0` compiles `SlippiLag.c` out completely).
+
+- **Suite 3 Result:** **T3.1 PASS, T3.2 PASS, T3.3 PASS** *(Match 2 server-side `.slp` decode around frame 600 optional against live server)*. **21 / 21** completed dual-spool replays drained so far (Suites 1–2 + T3.1) have exact SHA-256 parity between USB `/Slippi/*.slp` and the FTP server; `231056`, `010640`, and `224414` remain validly queued (`complete=1`) awaiting `ftp-1` restart.
 
 ## Suite 4 — Eventual FTP Convergence, Resume & Queue Poisoning *(Pending)*
 
