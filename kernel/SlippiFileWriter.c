@@ -36,6 +36,7 @@ extern char *strrchr(const char *s, int c);
 #define FTP_INGAME_EAGAIN_BACKOFF_MS 50
 #define SLIPPI_SLPZ_DIR "/slpz"
 #define SLIPPI_FTPQ_DIR "/ftpq"
+#define SLIPPI_DIAG_DIR "/diag"
 #define USB_SYNC_INTERVAL_MS 5000
 #define SLP_WRITE_BUF_SIZE   16384
 #define SPOOL_WRITE_BUF_SIZE 8192
@@ -260,6 +261,67 @@ static void generateSlpzFileName(const char *slpPath, char *slpzPath, u32 pathLe
 	slpzPath[dirLen] = '/';
 	memcpy(slpzPath + prefixLen, slpPath + 8, stemLen);
 	memcpy(slpzPath + prefixLen + stemLen, ".slpz", 6);
+}
+
+static void generateDiagFileName(const char *slpPath, char *diagPath, u32 pathLen)
+{
+	u32 len = strlen(slpPath);
+	u32 dirLen = strlen(SLIPPI_DIAG_DIR);
+	u32 prefixLen = dirLen + 1;
+	u32 stemLen;
+	if (len <= 12 || strncmp(slpPath, "/Slippi/", 8) != 0 ||
+		strcmp(slpPath + len - 4, ".slp") != 0)
+	{
+		diagPath[0] = '\0';
+		return;
+	}
+
+	stemLen = len - 12;
+	if (prefixLen + stemLen + 11 > pathLen)
+	{
+		diagPath[0] = '\0';
+		return;
+	}
+
+	memcpy(diagPath, SLIPPI_DIAG_DIR, dirLen);
+	diagPath[dirLen] = '/';
+	memcpy(diagPath + prefixLen, slpPath + 8, stemLen);
+	memcpy(diagPath + prefixLen + stemLen, ".diag.json", 11);
+}
+
+static int writeDiagnosticsToSecondaryDrive(const char *slpPath, const SlippiLagSummary *lagSummary)
+{
+	static FIL diagFile;
+	char diagPath[64];
+	const char *jsonBuf = NULL;
+	int len;
+	UINT written = 0;
+
+	generateDiagFileName(slpPath, diagPath, sizeof(diagPath));
+	if (diagPath[0] == '\0')
+		return -1;
+	len = slippi_ftp_build_diagnostics_json(lagSummary, &jsonBuf);
+	if (len <= 0 || !jsonBuf)
+		return -1;
+
+	FRESULT result = f_open_secondary_drive(
+		&diagFile, diagPath, FA_CREATE_ALWAYS | FA_WRITE);
+	if (result == FR_NO_PATH)
+	{
+		f_mkdir_secondary_drive(SLIPPI_DIAG_DIR);
+		result = f_open_secondary_drive(
+			&diagFile, diagPath, FA_CREATE_ALWAYS | FA_WRITE);
+	}
+	if (result != FR_OK)
+		return -1;
+
+	result = f_write(&diagFile, jsonBuf, (UINT)len, &written);
+	if (result == FR_OK && written < (UINT)len)
+		usbDiskFull = true;
+	if (result == FR_OK && written == (UINT)len)
+		result = f_sync(&diagFile);
+	FRESULT closeResult = f_close(&diagFile);
+	return result == FR_OK && written == (UINT)len && closeResult == FR_OK ? 0 : -1;
 }
 
 static void recordUsbWriteDuration(u32 startTicks)
@@ -1086,7 +1148,7 @@ static u32 SlippiHandlerThread(void *arg)
 					slippi_ftp_cancel_stream_upload();
 					ftp_streaming_this_game = false;
 				}
-				if (!gameState.inGame && ftp_remote_path[0] != '\0') {
+				if (!gameState.inGame && (hasFile || hasSpoolFile || ftp_remote_path[0] != '\0')) {
 					if (hasFile) {
 						f_close(&currentFile);
 						hasFile = false;
@@ -1097,10 +1159,14 @@ static u32 SlippiHandlerThread(void *arg)
 						hasSpoolFile = false;
 						spoolWriteLen = 0;
 					}
-					if (storage_enabled && (!use_usb || mounted))
-						if (!usbDiskFull)
-						SlippiLagWriteCsvSecondary();
-					if (ftp_enabled)
+					if (storage_enabled && (!use_usb || mounted)) {
+						if (!usbDiskFull) {
+							SlippiLagWriteCsvSecondary();
+							if (gameStartTime != 0)
+								writeDiagnosticsToSecondaryDrive(generateFileName(false), NULL);
+						}
+					}
+					if (ftp_enabled && ftp_remote_path[0] != '\0')
 						slippi_ftp_upload_diagnostics(ftp_remote_path);
 					ftp_remote_path[0] = '\0';
 					dual_spool_this_game = false;
@@ -1625,6 +1691,15 @@ static u32 SlippiHandlerThread(void *arg)
 
 		if (reader.lastReadResult.isGameEnd) 
 		{
+			SlippiLagSummary lagSnapshot;
+			bool haveLagSnapshot = false;
+			const SlippiLagSummary *liveLag = SlippiLagGetSummary();
+			if (liveLag)
+			{
+				lagSnapshot = *liveLag;
+				haveLagSnapshot = true;
+			}
+			const SlippiLagSummary *diagLag = haveLagSnapshot ? &lagSnapshot : NULL;
 			bool diagnostics_uploaded = false;
 			bool slpFinalized = false;
 			diagnostic->game_end_seen = 1;
@@ -1765,6 +1840,8 @@ static u32 SlippiHandlerThread(void *arg)
 
 					if (!usbDiskFull)
 						SlippiLagWriteCsvSecondary();
+					if (haveLagSnapshot && !gameState.inGame && liveLag)
+						lagSnapshot.csv_status = liveLag->csv_status;
 
 					diagnostic->slp_ok = slpFinalized ? 1 : 0;
 					diagnostic->spool_ok = spoolFinalized ? 1 : 0;
@@ -1780,8 +1857,14 @@ static u32 SlippiHandlerThread(void *arg)
 						diagnostic->pending_ftpq_count = 0;
 					}
 
+					if (!usbDiskFull)
+					{
+						if (writeDiagnosticsToSecondaryDrive(fileName, diagLag) < 0)
+							dbgprintf("SlippiFileWriter: Failed to write local diagnostics %s\r\n", fileName);
+					}
+
 					if (ftp_enabled && ftp_remote_path[0] != '\0') {
-						slippi_ftp_upload_diagnostics(ftp_remote_path);
+						slippi_ftp_upload_diagnostics_with_lag(ftp_remote_path, diagLag);
 						diagnostics_uploaded = true;
 					}
 
@@ -1816,7 +1899,7 @@ static u32 SlippiHandlerThread(void *arg)
 					diagnostic->slp_ok = slpFinalized ? 1 : 0;
 					diagnostic->spool_ok = spoolFinalized ? 1 : 0;
 					diagnostic->pending_ftpq_count = 0;
-					slippi_ftp_upload_diagnostics(ftp_remote_path);
+					slippi_ftp_upload_diagnostics_with_lag(ftp_remote_path, diagLag);
 				}
 				writtenByteCount = 0;
 				hasFile = false;

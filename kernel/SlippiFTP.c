@@ -1799,27 +1799,18 @@ slippi_ftp_diagnostics_t* slippi_ftp_get_diagnostics(void) {
 	return &diagnostics;
 }
 
-static int slippi_ftp_upload_diagnostics_impl(const char* remote_path) {
-	extern s32 top_fd;
+int slippi_ftp_build_diagnostics_json(const SlippiLagSummary* lag_override, const char** out_payload) {
 	// Worst case is ~1.5 KB (base fields + tcp + lag + 4 controller ports); server caps at 2048.
-	static char payload[2048];
-	static char filename[256];
-	static slippi_ftp_client_t client;
+	static char diag_payload[2048] ALIGNED(32);
 	SlippiControllerProbeState probe;
 	int len, ch;
-	if (!ftp_initialized || !slippi_settings || !remote_path || !*remote_path || gameState.inGame) {
-		diagnostics.diag_stage = gameState.inGame ? 20 : 2;
-		diagnostics.diag_result = SLIPPI_FTP_ERROR;
-		return SLIPPI_FTP_ERROR;
-	}
-	if (strlen(remote_path) + sizeof(".diag.json") > sizeof(filename))
-		return SLIPPI_FTP_ERROR;
-	_sprintf(filename, "%s.diag.json", remote_path);
+	if (!out_payload)
+		return -1;
 	sync_before_read((void*)0x13003000, 0x20);
 	u32 ios_raw = read32(0x13003000);
 	u32 ios_ver = (ios_raw >> 16) & 0xFFFFu;
 	u32 ios_rev = ios_raw & 0xFFFFu;
-	len = _sprintf(payload,
+	len = _sprintf(diag_payload,
 		"{\"version\":3,\"bytes_sent\":%u,\"stalls\":%u,\"max_stall_ms\":%u,"
 		"\"max_backlog\":%u,\"last_socket_error\":%d,\"start_result\":%d,"
 		"\"cancel_reason\":%d,\"abort_reason\":%u,\"eagain_yields\":%u,\"footer_result\":%d,\"finish_result\":%d,"
@@ -1840,31 +1831,59 @@ static int slippi_ftp_upload_diagnostics_impl(const char* remote_path) {
 		ios_ver, ios_rev, diagnostics.rtc_epoch_suspect);
 #if SLIPPI_LAG_MODE != SLIPPI_LAG_MODE_OFF
 	{
-		const SlippiLagSummary *ls = SlippiLagGetSummary();
-		len += _sprintf(payload + len,
-			"\"lag\":{\"mode\":\"%s\",\"frames\":%u,\"over_20ms\":%u,\"over_25ms\":%u,"
-			"\"over_50ms\":%u,\"max_dt_us\":%u,\"drift_ms\":%d,\"max_loop_us\":%u,"
-			"\"loop_over_5ms\":%u,\"loop_over_10ms\":%u,\"comp_calls\":%u,"
-			"\"max_comp_us\":%u,\"comp_total_ms\":%u,\"max_send_us\":%u,\"csv\":%u},",
-			SlippiLagModeName(), ls->frames, ls->over_20ms, ls->over_25ms,
-			ls->over_50ms, ls->max_dt_us, ls->drift_ms, ls->max_loop_us,
-			ls->loop_over_5ms, ls->loop_over_10ms, ls->comp_calls,
-			ls->max_comp_us, ls->comp_total_ms, ls->max_send_us, ls->csv_status);
+		const SlippiLagSummary *ls = lag_override ? lag_override : SlippiLagGetSummary();
+		if (ls) {
+			len += _sprintf(diag_payload + len,
+				"\"lag\":{\"mode\":\"%s\",\"frames\":%u,\"over_20ms\":%u,\"over_25ms\":%u,"
+				"\"over_50ms\":%u,\"max_dt_us\":%u,\"drift_ms\":%d,\"max_loop_us\":%u,"
+				"\"loop_over_5ms\":%u,\"loop_over_10ms\":%u,\"comp_calls\":%u,"
+				"\"max_comp_us\":%u,\"comp_total_ms\":%u,\"max_send_us\":%u,\"csv\":%u},",
+				SlippiLagModeName(), ls->frames, ls->over_20ms, ls->over_25ms,
+				ls->over_50ms, ls->max_dt_us, ls->drift_ms, ls->max_loop_us,
+				ls->loop_over_5ms, ls->loop_over_10ms, ls->comp_calls,
+				ls->max_comp_us, ls->comp_total_ms, ls->max_send_us, ls->csv_status);
+		}
 	}
+#else
+	(void)lag_override;
 #endif
-	len += _sprintf(payload + len, "\"controller_ports\":[");
+	len += _sprintf(diag_payload + len, "\"controller_ports\":[");
 	for (ch = 0; ch < 4; ch++) {
 		SlippiGetControllerProbeState(ch, &probe);
-		len += _sprintf(payload + len,
+		len += _sprintf(diag_payload + len,
 			"%s{\"tag\":\"%08x\",\"calls\":%u,\"attempts\":%u,\"rearms\":%u,\"runs\":%u,"
 			"\"n_chunks\":%u,\"comcsr\":\"%08x\",\"iobuf0\":\"%08x\",\"cmd_idx\":%d,"
 			"\"valid_len\":%u}",
 			ch ? "," : "", probe.tag, probe.calls, probe.attempts, probe.rearms, probe.runs,
 			probe.n_chunks, probe.comcsr, probe.iobuf0, probe.cmd_idx, probe.valid_len);
 	}
-	payload[len++] = ']';
-	payload[len++] = '}';
-	payload[len] = '\0';
+	diag_payload[len++] = ']';
+	diag_payload[len++] = '}';
+	diag_payload[len] = '\0';
+	*out_payload = diag_payload;
+	return len;
+}
+
+static int slippi_ftp_upload_diagnostics_impl(const char* remote_path, const SlippiLagSummary* lag_override) {
+	extern s32 top_fd;
+	static char filename[256];
+	static slippi_ftp_client_t client;
+	const char* payload_ptr = NULL;
+	int len;
+	if (!ftp_initialized || !slippi_settings || !remote_path || !*remote_path || gameState.inGame) {
+		diagnostics.diag_stage = gameState.inGame ? 20 : 2;
+		diagnostics.diag_result = SLIPPI_FTP_ERROR;
+		return SLIPPI_FTP_ERROR;
+	}
+	if (strlen(remote_path) + sizeof(".diag.json") > sizeof(filename))
+		return SLIPPI_FTP_ERROR;
+	_sprintf(filename, "%s.diag.json", remote_path);
+	len = slippi_ftp_build_diagnostics_json(lag_override, &payload_ptr);
+	if (len <= 0 || !payload_ptr) {
+		diagnostics.diag_stage = 2;
+		diagnostics.diag_result = SLIPPI_FTP_ERROR;
+		return SLIPPI_FTP_ERROR;
+	}
 	// dbgprintf renders into a 256-byte stack buffer, so never pass it the payload.
 	dbgprintf("FTP Diagnostics: %d bytes\r\n", len);
 	memset(&client, 0, sizeof(client));
@@ -1879,7 +1898,7 @@ static int slippi_ftp_upload_diagnostics_impl(const char* remote_path) {
 	}
 	if (result == SLIPPI_FTP_SUCCESS) {
 		diagnostics.diag_stage = 5;
-		result = slippi_ftp_upload_file(&client, NULL, (const u8*)payload, strlen(payload), filename);
+		result = slippi_ftp_upload_file(&client, NULL, (const u8*)payload_ptr, (u32)len, filename);
 	}
 	if (result == SLIPPI_FTP_SUCCESS)
 		diagnostics.diag_stage = 6;
@@ -1965,7 +1984,7 @@ int slippi_ftp_upload_replay_file(const char* local_path, const char* remote_pat
 	return res;
 }
 
-int slippi_ftp_upload_diagnostics(const char* remote_path) {
+int slippi_ftp_upload_diagnostics_with_lag(const char* remote_path, const SlippiLagSummary* lag_override) {
 	int res;
 	ftp_busy = 1;
 	if (!NetIsReady()) {
@@ -1974,7 +1993,11 @@ int slippi_ftp_upload_diagnostics(const char* remote_path) {
 		ftp_busy = 0;
 		return SLIPPI_FTP_CONNECT_FAIL;
 	}
-	res = slippi_ftp_upload_diagnostics_impl(remote_path);
+	res = slippi_ftp_upload_diagnostics_impl(remote_path, lag_override);
 	ftp_busy = 0;
 	return res;
+}
+
+int slippi_ftp_upload_diagnostics(const char* remote_path) {
+	return slippi_ftp_upload_diagnostics_with_lag(remote_path, NULL);
 }

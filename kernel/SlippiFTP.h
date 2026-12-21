@@ -10,6 +10,7 @@ Based on ftpii FTP implementation
 #include "../common/include/Slippi.h"
 #include "ff_utf8.h"
 #include "global.h"
+#include "SlippiLag.h"
 
 // FTP client return codes
 #define SLIPPI_FTP_SUCCESS		0
@@ -110,6 +111,8 @@ typedef struct {
 
 void slippi_ftp_reset_diagnostics(void);
 slippi_ftp_diagnostics_t* slippi_ftp_get_diagnostics(void);
+int slippi_ftp_build_diagnostics_json(const SlippiLagSummary* lag_override, const char** out_payload);
 int slippi_ftp_upload_diagnostics(const char* remote_path);
+int slippi_ftp_upload_diagnostics_with_lag(const char* remote_path, const SlippiLagSummary* lag_override);
 
 #endif /* _SLIPPI_FTP_H_ */
